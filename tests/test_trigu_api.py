@@ -3,10 +3,12 @@ import inspect
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from core import trigu_api
-from core.trigu_api import TriguSupply
+from core import trigu_product_images
+from core.trigu_api import TriguApiError, TriguSupply
 from core.ozon_sizes import strip_matching_article_size_suffix
 from gui.dialogs.load_supplies_dialog import (
     FILTER_COMBO_WIDTH, SUPPLY_SEARCH_WIDTH, LoadSuppliesDialog,
@@ -16,9 +18,13 @@ from gui.dialogs.trigu_report_dialog import (
     build_report_periods, filter_supply_reports, format_supply_report,
     supply_report_type,
 )
+from gui.dialogs import product_image_dialog
+from gui.dialogs.product_image_dialog import ProductImageDialog
 from gui.main_window import MainWindow
 from gui.widgets.supply_tree import SupplyTreeModel
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QBuffer, QIODevice, Qt
+from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtNetwork import QNetworkReply
 from PySide6.QtWidgets import QApplication, QHeaderView
 
 
@@ -28,6 +34,20 @@ class _Response:
 
     def read(self):
         return json.dumps(self.value).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class _BinaryResponse:
+    def __init__(self, content):
+        self.content = content
+
+    def read(self, _limit=None):
+        return self.content
 
     def __enter__(self):
         return self
@@ -159,6 +179,121 @@ class TriguClientTests(unittest.TestCase):
                 self.assertEqual(trigu_api.load_search_runs(), [])
                 self.assertEqual(trigu_api.load_work_finishes(), [])
             self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["trigu_api_key"], "secret")
+
+    def test_product_image_preferences_and_one_file_per_article(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            ssl_context = object()
+            with patch.object(trigu_product_images, "get_data_path", return_value=str(config_path)), patch.object(
+                trigu_product_images, "get_data_dir", return_value=directory,
+            ), patch.object(
+                trigu_product_images, "urlopen", return_value=_BinaryResponse(b"image"),
+            ) as request, patch.object(
+                trigu_product_images, "_build_ssl_context", return_value=ssl_context,
+            ):
+                trigu_product_images.save_product_image_preferences(
+                    enabled=True, stores={"Никита"},
+                )
+                self.assertTrue(trigu_product_images.should_download_product_images("Никита"))
+                result = trigu_product_images.download_supply_product_images(
+                    SimpleNamespace(name="Вечер", number="OZ-1"), "Никита", "OZON",
+                    [
+                        {"article": "ART/1", "photo_big": "https://example.test/a.webp"},
+                        {"article": "ART/1", "photo_big": "https://example.test/b.webp"},
+                    ],
+                )
+            files = [
+                path for path in (Path(directory) / "Trigu изображения").rglob("*")
+                if path.is_file()
+            ]
+            self.assertEqual(result.downloaded, 1)
+            self.assertEqual(len(files), 1)
+            self.assertTrue(files[0].name.startswith("ART_1"))
+            self.assertEqual(files[0].parent.name, "Никита")
+            self.assertNotIn("Authorization", request.call_args.args[0].headers)
+            self.assertIs(request.call_args.kwargs["context"], ssl_context)
+
+    def test_product_image_download_uses_system_ssl_after_python_ssl_error(self):
+        context = object()
+        with patch.object(
+            trigu_product_images, "urlopen", side_effect=OSError("certificate"),
+        ), patch.object(
+            trigu_product_images, "_download_image_with_system_ssl", return_value=b"image",
+        ) as system_download:
+            self.assertEqual(
+                trigu_product_images._download_image_bytes("https://example.test/image.webp", context),
+                b"image",
+            )
+        system_download.assert_called_once_with("https://example.test/image.webp")
+
+    def test_daily_export_writes_active_supplies_once_per_day(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            client = Mock()
+            client.list_active_supplies.return_value = [
+                TriguSupply(
+                    "WB-1", "Пушкино 25.11 - 1", "WB Shop", "WB",
+                    "forming", "Формируется", 1,
+                ),
+                TriguSupply(
+                    "OZ-2", "Ozon поставка", "Ozon Shop", "OZON",
+                    "production", "В работе", 2,
+                ),
+            ]
+            with patch.object(
+                trigu_api, "get_data_path", return_value=str(config_path),
+            ), patch.object(
+                trigu_api, "get_settings_dir", return_value=directory,
+            ):
+                self.assertTrue(
+                    trigu_api.export_daily_active_supplies(
+                        client, "2026-12-02",
+                    )
+                )
+                export_path = Path(
+                    trigu_api.get_daily_supply_export_path()
+                )
+                self.assertEqual(
+                    export_path.read_text(encoding="utf-8"),
+                    "Пушкино 25.11 - 1 - WB Shop\n"
+                    "Ozon поставка - Ozon Shop\n",
+                )
+                self.assertFalse(
+                    trigu_api.export_daily_active_supplies(
+                        client, "2026-12-02",
+                    )
+                )
+            client.list_active_supplies.assert_called_once()
+            self.assertEqual(
+                json.loads(config_path.read_text(encoding="utf-8"))[
+                    trigu_api.DAILY_SUPPLY_EXPORT_DATE_CONFIG_KEY
+                ],
+                "2026-12-02",
+            )
+
+    def test_failed_daily_export_preserves_previous_file_and_retries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config_path = Path(directory) / "config.json"
+            export_path = Path(directory) / trigu_api.DAILY_SUPPLY_EXPORT_FILENAME
+            export_path.write_text("Вчерашняя поставка - Магазин\n", encoding="utf-8")
+            client = Mock()
+            client.list_active_supplies.side_effect = TriguApiError("offline")
+            with patch.object(
+                trigu_api, "get_data_path", return_value=str(config_path),
+            ), patch.object(
+                trigu_api, "get_settings_dir", return_value=directory,
+            ):
+                with self.assertRaises(TriguApiError):
+                    trigu_api.export_daily_active_supplies(
+                        client, "2026-12-02",
+                    )
+                self.assertEqual(
+                    export_path.read_text(encoding="utf-8"),
+                    "Вчерашняя поставка - Магазин\n",
+                )
+                self.assertTrue(
+                    trigu_api.is_daily_supply_export_due("2026-12-02")
+                )
 
 
 class LoadSuppliesDialogTests(unittest.TestCase):
@@ -344,6 +479,46 @@ class TriguOrderingTests(unittest.TestCase):
             {"category": "", "quantity": 0},
         ])
         self.assertEqual(result, {"Кружки": 3, "Без категории": 1})
+
+    def test_article_photo_urls_are_kept_only_for_trigu_rows(self):
+        model = SupplyTreeModel()
+        trigu_delivery = model.add_delivery("API", "Shop", "WB", "/prints")
+        model.add_articles(
+            trigu_delivery, ["A", "B"], ["S", "M"], ["", ""],
+            photo_urls=["https://example.test/photo.webp", ""],
+        )
+        local_delivery = model.add_delivery("local.pdf", "Shop", "WB", "/prints")
+        model.add_articles(local_delivery, ["C"], ["L"], [""])
+        self.assertEqual(trigu_delivery.child(0).photo_url, "https://example.test/photo.webp")
+        self.assertEqual(trigu_delivery.child(1).photo_url, "")
+        self.assertEqual(local_delivery.child(0).photo_url, "")
+
+    def test_image_preview_accepts_qt_no_error_response(self):
+        QApplication.instance() or QApplication([])
+        image = QImage(1, 1, QImage.Format.Format_ARGB32)
+        image.fill(Qt.GlobalColor.red)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        photo_url = "https://cached.example.test/photo.png"
+        product_image_dialog._IMAGE_CACHE[photo_url] = QPixmap(1, 1)
+        dialog = ProductImageDialog(photo_url, "ART")
+
+        class Reply:
+            def error(self):
+                return QNetworkReply.NetworkError.NoError
+
+            def readAll(self):
+                return buffer.data()
+
+            def deleteLater(self):
+                pass
+
+        dialog._photo_url = "https://example.test/photo.png"
+        dialog._reply = Reply()
+        dialog._on_finished()
+        self.assertFalse(dialog.image_label.pixmap().isNull())
+        dialog.close()
 
     def test_report_periods_split_largest_daily_gap_and_respect_manual_finish(self):
         runs = [

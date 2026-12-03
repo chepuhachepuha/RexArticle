@@ -17,9 +17,14 @@ from PySide6.QtCore import Qt, QTime, QTimer, QObject, QRunnable, QThreadPool, S
 from core.store_manager import (
     load_stores, normalise_additional_sources, prune_unused_indexes, save_stores,
 )
-from core.paths import get_data_path
+from core.paths import get_data_path, get_runtime_data_dir
 from core.json_storage import atomic_write_json
 from core.personalization import normalise_store_suffix_exclusions
+from core.app_update import (
+    UpdateError, download_release_installer, fetch_latest_release,
+    is_update_available,
+)
+from core.app_version import get_app_version, is_development_version
 from indexer import (
     normalise_source,
     remove_index_for_store,
@@ -29,6 +34,9 @@ from indexer import (
 from core.trigu_api import (
     TriguApiError, TriguClient, load_api_key, load_category_order,
     load_marketplace_order, save_api_key, save_trigu_preferences,
+)
+from core.trigu_product_images import (
+    load_product_image_preferences, save_product_image_preferences,
 )
 from matcher import get_matcher_options, resolve_matcher_name
 from core.text_normalization import normalize_article
@@ -231,6 +239,60 @@ class SettingsIndexWorker(QRunnable):
             self.signals.error.emit(str(error))
 
 
+class UpdateCheckSignals(QObject):
+    completed = Signal(object)
+    error = Signal(str)
+
+
+class UpdateCheckWorker(QRunnable):
+    """Fetch GitHub release metadata without blocking the settings dialog."""
+
+    def __init__(self):
+        super().__init__()
+        self.signals = UpdateCheckSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            self.signals.completed.emit(fetch_latest_release())
+        except UpdateError as error:
+            self.signals.error.emit(str(error))
+        except Exception:
+            self.signals.error.emit("Не удалось проверить обновления.")
+
+
+class UpdateDownloadSignals(QObject):
+    progress = Signal(int, int)
+    completed = Signal(str)
+    error = Signal(str)
+
+
+class UpdateDownloadWorker(QRunnable):
+    """Download a verified installer without freezing the UI."""
+
+    def __init__(self, release, destination_dir):
+        super().__init__()
+        self.release = release
+        self.destination_dir = destination_dir
+        self.signals = UpdateDownloadSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            installer_path = download_release_installer(
+                self.release,
+                self.destination_dir,
+                progress_callback=self.signals.progress.emit,
+            )
+        except UpdateError as error:
+            self.signals.error.emit(str(error))
+            return
+        except Exception:
+            self.signals.error.emit("Не удалось скачать обновление.")
+            return
+        self.signals.completed.emit(installer_path)
+
+
 class IndexProgressDialog(QDialog):
     def __init__(self, total, parent=None):
         super().__init__(parent)
@@ -351,6 +413,52 @@ class StoreSuffixExclusionsDialog(QDialog):
         return {
             store_name
             for store_name, checkbox in self._checkboxes.items()
+            if checkbox.isChecked()
+        }
+
+
+class TriguProductImageStoresDialog(QDialog):
+    """Choose stores whose Trigu product photos should be archived."""
+
+    def __init__(self, stores, display_name, selected_store_names, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Магазины для сохранения фото Trigu")
+        self.resize(520, 460)
+        self._checkboxes = {}
+        layout = QVBoxLayout(self)
+        hint = QLabel(
+            "Фото товаров выбранных магазинов будут сохраняться при загрузке "
+            "поставок Trigu."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        container = QWidget(scroll)
+        stores_layout = QVBoxLayout(container)
+        selected = set(selected_store_names or [])
+        for store_name in stores:
+            label = display_name(store_name)
+            checkbox = QCheckBox(label, container)
+            checkbox.setChecked(store_name in selected)
+            self._checkboxes[store_name] = checkbox
+            stores_layout.addWidget(checkbox)
+        if not self._checkboxes:
+            stores_layout.addWidget(QLabel("Настроенных магазинов пока нет", container))
+        stores_layout.addStretch()
+        scroll.setWidget(container)
+        layout.addWidget(scroll)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+            parent=self,
+        )
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_store_names(self):
+        return {
+            store_name for store_name, checkbox in self._checkboxes.items()
             if checkbox.isChecked()
         }
 
@@ -481,6 +589,8 @@ class SettingsWindow(QDialog):
         self.index_worker = None
         self.index_dialog = None
         self.index_thread_pool = QThreadPool.globalInstance()
+        self._update_check_worker = None
+        self._update_download_worker = None
 
         self._save_timer = QTimer()
         self._save_timer.setSingleShot(True)
@@ -895,6 +1005,23 @@ class SettingsWindow(QDialog):
         behavior_layout.addWidget(self.logs_button)
 
         layout.addWidget(behavior_group)
+
+        updates_group = QGroupBox("Обновления программы")
+        updates_group.setProperty("settingsCard", True)
+        updates_layout = QVBoxLayout(updates_group)
+        self.update_version_label = QLabel(
+            f"Текущая версия: {get_app_version()}"
+        )
+        updates_layout.addWidget(self.update_version_label)
+        self.update_status_label = QLabel(
+            "Проверка выполняется только по нажатию кнопки."
+        )
+        self.update_status_label.setWordWrap(True)
+        updates_layout.addWidget(self.update_status_label)
+        self.update_check_button = QPushButton("Проверить обновления")
+        self.update_check_button.clicked.connect(self._check_for_updates)
+        updates_layout.addWidget(self.update_check_button)
+        layout.addWidget(updates_group)
         layout.addStretch()
 
         for checkbox in (
@@ -907,6 +1034,112 @@ class SettingsWindow(QDialog):
             self._update_store_suffix_exclusions_button
         )
         return tab
+
+    def _set_update_check_enabled(self, enabled, status=None):
+        self.update_check_button.setEnabled(enabled)
+        if status is not None:
+            self.update_status_label.setText(status)
+
+    def _check_for_updates(self):
+        if not sys.platform.startswith("win"):
+            QMessageBox.information(
+                self,
+                "Обновления",
+                "Автообновление доступно только в Windows-версии RexArticles.",
+            )
+            return
+        installed_version = get_app_version()
+        if is_development_version(installed_version):
+            QMessageBox.information(
+                self,
+                "Обновления",
+                "Вы используете версию разработки. Автообновление доступно "
+                "только для опубликованных Windows-версий.",
+            )
+            return
+        if self._update_check_worker is not None:
+            return
+        self._set_update_check_enabled(False, "Проверяем свежую версию на GitHub…")
+        worker = UpdateCheckWorker()
+        worker.signals.completed.connect(self._on_update_check_completed)
+        worker.signals.error.connect(self._on_update_check_error)
+        self._update_check_worker = worker
+        self.index_thread_pool.start(worker)
+
+    def _on_update_check_completed(self, release):
+        self._update_check_worker = None
+        installed_version = get_app_version()
+        if not is_update_available(installed_version, release):
+            status = f"Установлена актуальная версия: {installed_version}."
+            self._set_update_check_enabled(True, status)
+            QMessageBox.information(self, "Обновления", status)
+            return
+
+        self._set_update_check_enabled(
+            True,
+            f"Доступна новая версия: {release.version}.",
+        )
+        answer = QMessageBox.question(
+            self,
+            "Доступно обновление",
+            f"Установлена версия {installed_version}.\n"
+            f"Доступна версия {release.version}.\n\n"
+            "Скачать и установить обновление сейчас? Программа закроется, "
+            "а после установки запустится снова.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._download_update(release)
+
+    def _on_update_check_error(self, message):
+        self._update_check_worker = None
+        self._set_update_check_enabled(True, "Не удалось проверить обновления.")
+        QMessageBox.warning(self, "Обновления", message)
+
+    def _download_update(self, release):
+        if self._update_download_worker is not None:
+            return
+        self._set_update_check_enabled(False, "Скачиваем обновление…")
+        worker = UpdateDownloadWorker(
+            release,
+            os.path.join(get_runtime_data_dir(), "updates"),
+        )
+        worker.signals.progress.connect(self._on_update_download_progress)
+        worker.signals.completed.connect(self._on_update_download_completed)
+        worker.signals.error.connect(self._on_update_download_error)
+        self._update_download_worker = worker
+        self.index_thread_pool.start(worker)
+
+    def _on_update_download_progress(self, downloaded, total):
+        if total > 0:
+            percent = min(100, round(downloaded * 100 / total))
+            self.update_status_label.setText(f"Скачиваем обновление: {percent}%")
+        else:
+            self.update_status_label.setText(
+                f"Скачиваем обновление: {downloaded // (1024 * 1024)} МБ"
+            )
+
+    def _on_update_download_completed(self, installer_path):
+        self._update_download_worker = None
+        parent = self.parent()
+        if not hasattr(parent, "start_application_update"):
+            self._on_update_download_error(
+                "Не удалось передать обновление главному окну программы."
+            )
+            return
+        try:
+            parent.start_application_update(installer_path)
+        except UpdateError as error:
+            self._on_update_download_error(str(error))
+            return
+        self.update_status_label.setText("Обновление запускается…")
+        self.accept()
+
+    def _on_update_download_error(self, message):
+        self._update_download_worker = None
+        self._set_update_check_enabled(True, "Не удалось скачать обновление.")
+        QMessageBox.warning(self, "Обновления", message)
 
     def _display_store_name(self, store_name):
         display_name = str(self.store_display_names.get(store_name, "")).strip()
@@ -1083,6 +1316,33 @@ class SettingsWindow(QDialog):
         self.trigu_status = QLabel("Ключ сохранён" if load_api_key() else "Не подключено")
         layout.addWidget(self.trigu_status)
 
+        images_group = QGroupBox("Фото товаров Trigu")
+        images_group.setProperty("settingsCard", True)
+        images_layout = QVBoxLayout(images_group)
+        self.trigu_save_images_checkbox = QCheckBox(
+            "Сохранять фото товаров при загрузке поставки"
+        )
+        images_enabled, self.trigu_image_stores = load_product_image_preferences()
+        self.trigu_save_images_checkbox.setChecked(images_enabled)
+        images_layout.addWidget(self.trigu_save_images_checkbox)
+        images_hint = QLabel(
+            "Фото сохраняются в рабочих данных программы, отдельно по магазину, "
+            "площадке и поставке. Один артикул — один файл."
+        )
+        images_hint.setWordWrap(True)
+        images_layout.addWidget(images_hint)
+        images_actions = QHBoxLayout()
+        self.trigu_image_stores_button = QPushButton()
+        self.trigu_image_stores_button.clicked.connect(self._edit_trigu_image_stores)
+        images_actions.addWidget(self.trigu_image_stores_button)
+        images_actions.addStretch()
+        images_layout.addLayout(images_actions)
+        layout.addWidget(images_group)
+        self.trigu_save_images_checkbox.toggled.connect(
+            self._save_trigu_image_preferences
+        )
+        self._update_trigu_image_stores_button()
+
         order_title = QLabel("Порядок площадок")
         order_title.setObjectName("settingsTitle")
         layout.addWidget(order_title)
@@ -1186,6 +1446,35 @@ class SettingsWindow(QDialog):
             marketplace_order=self.trigu_marketplace_order.currentData(),
             category_order=self._trigu_category_values(),
         )
+
+    def _update_trigu_image_stores_button(self):
+        count = len(self.trigu_image_stores.intersection(self.stores))
+        self.trigu_image_stores_button.setText(
+            "Выбрать магазины…" if not count else f"Выбрать магазины… ({count})"
+        )
+        self.trigu_image_stores_button.setEnabled(
+            self.trigu_save_images_checkbox.isChecked()
+        )
+
+    def _save_trigu_image_preferences(self, *_):
+        try:
+            save_product_image_preferences(
+                enabled=self.trigu_save_images_checkbox.isChecked(),
+                stores=self.trigu_image_stores,
+            )
+        except OSError as error:
+            QMessageBox.critical(self, "Фото Trigu", f"Не удалось сохранить настройку: {error}")
+            return
+        self._update_trigu_image_stores_button()
+
+    def _edit_trigu_image_stores(self):
+        dialog = TriguProductImageStoresDialog(
+            self.stores, self._display_store_name, self.trigu_image_stores, self,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self.trigu_image_stores = dialog.selected_store_names()
+        self._save_trigu_image_preferences()
 
     def _move_trigu_category(self, offset):
         row = self.trigu_category_order.currentRow()

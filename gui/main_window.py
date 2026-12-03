@@ -17,6 +17,7 @@ from PySide6.QtGui import QAction, QDesktopServices
 from core.paths import get_data_path
 from core.json_storage import atomic_write_json
 from core.cancellation import CancellationToken, OperationCancelled
+from core.app_update import UpdateError, start_installer_after_exit
 from core.personalization import (
     normalise_store_suffix_exclusions,
     should_append_store_suffix,
@@ -28,6 +29,7 @@ from gui.widgets.override_delegate import OverrideButtonDelegate
 from gui.dialogs.parse_progress_dialog import ParseProgressDialog
 from gui.dialogs.load_supplies_dialog import LoadSuppliesDialog
 from gui.dialogs.trigu_report_dialog import TriguReportDialog
+from gui.dialogs.product_image_dialog import ProductImageDialog
 from core.store_manager import load_stores, save_stores, get_type_data
 from core.storage_backend import NetworkReadError, copy_resource
 from core.network_paths import is_network_path
@@ -51,8 +53,12 @@ from core.trigu_api import (
     load_processed_supply_reports, load_search_runs, load_work_finishes,
     mark_supply_processed, mark_work_finished, record_search_run,
     register_categories, save_processed_supply_report, clear_report_history,
+    export_daily_active_supplies,
 )
 from core.ozon_sizes import strip_matching_article_size_suffix
+from core.trigu_product_images import (
+    download_supply_product_images, should_download_product_images,
+)
 
 
 # ============================================
@@ -394,6 +400,55 @@ class IndexRebuildWorker(QRunnable):
             self.signals.error.emit(str(e))
 
 
+class DailySupplyExportSignals(QObject):
+    completed = Signal(bool)
+    error = Signal(str)
+
+
+class DailySupplyExportWorker(QRunnable):
+    """Fetch today's Trigu delivery-to-store map without blocking the UI."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAutoDelete(True)
+        self.signals = DailySupplyExportSignals()
+
+    @Slot()
+    def run(self):
+        try:
+            self.signals.completed.emit(export_daily_active_supplies())
+        except (OSError, TriguApiError) as error:
+            self.signals.error.emit(str(error))
+        except Exception as error:
+            self.signals.error.emit(f"Непредвиденная ошибка: {error}")
+
+
+class TriguImageDownloadSignals(QObject):
+    completed = Signal(str, int, int)
+
+
+class TriguImageDownloadWorker(QRunnable):
+    """Store selected supply photos without delaying the import UI."""
+
+    def __init__(self, supply, store_name, marketplace, items):
+        super().__init__()
+        self.supply = supply
+        self.store_name = store_name
+        self.marketplace = marketplace
+        self.items = list(items)
+        self.signals = TriguImageDownloadSignals()
+
+    @Slot()
+    def run(self):
+        result = download_supply_product_images(
+            self.supply, self.store_name, self.marketplace, self.items,
+        )
+        self.signals.completed.emit(
+            self.supply.name or self.supply.number,
+            result.downloaded, result.failed,
+        )
+
+
 class SearchSignals(QObject):
     article_status = Signal(object, int, str)
     article_copied = Signal(object, int, str)
@@ -624,11 +679,14 @@ class MainWindow(QMainWindow):
 
         self.thread_pool = QThreadPool()
         self.thread_pool.setMaxThreadCount(6)
+        self.image_download_pool = QThreadPool()
+        self.image_download_pool.setMaxThreadCount(2)
         self.shutdown_token = CancellationToken()
         self._shutdown_started = False
         self._shutdown_dialog = None
         self._shutdown_poll_timer = None
         self._shutdown_deadline_timer = None
+        self._daily_supply_export_worker = None
 
         self.pdf_files = []
         self.delivery_items = []
@@ -647,6 +705,40 @@ class MainWindow(QMainWindow):
         self.setup_drag_drop()
         # Compatibility for callers that used to stop the retired cloud timer.
         self.cloud_auto_timer = QTimer(self)
+
+    def start_daily_supply_export(self):
+        """Queue the once-per-day Trigu mapping export after the window opens."""
+        if self._shutdown_started or self._daily_supply_export_worker:
+            return
+        worker = DailySupplyExportWorker()
+        worker.signals.completed.connect(self._on_daily_supply_export_completed)
+        worker.signals.error.connect(self._on_daily_supply_export_error)
+        self._daily_supply_export_worker = worker
+        self.thread_pool.start(worker)
+
+    def _on_daily_supply_export_completed(self, updated):
+        self._daily_supply_export_worker = None
+        if updated:
+            print("[TRIGU] Обновлён ежедневный файл поставок и магазинов")
+
+    def _on_daily_supply_export_error(self, error):
+        self._daily_supply_export_worker = None
+        print(f"[TRIGU] Ежедневный файл поставок не обновлён: {error}")
+
+    def _queue_trigu_product_images(self, supply, store_name, marketplace, items):
+        if self._shutdown_started or not should_download_product_images(store_name):
+            return
+        worker = TriguImageDownloadWorker(supply, store_name, marketplace, items)
+        worker.signals.completed.connect(self._on_trigu_images_completed)
+        self.image_download_pool.start(worker)
+
+    def _on_trigu_images_completed(self, supply_name, downloaded, failed):
+        if downloaded or failed:
+            print(
+                f"[TRIGU] Фото поставки {supply_name}: "
+                f"сохранено {downloaded}, ошибок {failed}"
+            )
+
     # ============================================
     # Конфигурация
     # ============================================
@@ -732,6 +824,7 @@ class MainWindow(QMainWindow):
         self.override_delegate = OverrideButtonDelegate()
         self.override_delegate.override_clicked.connect(self.on_override_clicked)
         self.override_delegate.restart_clicked.connect(self.on_restart_clicked)
+        self.override_delegate.photo_clicked.connect(self.on_photo_clicked)
         self.tree_view.setItemDelegateForColumn(4, self.override_delegate)
 
         # ✅ Пункт 1: Клик по строке поставки раскрывает/сворачивает
@@ -764,6 +857,13 @@ class MainWindow(QMainWindow):
             self.tree_view.collapse(index)
         else:
             self.tree_view.expand(index)
+
+    def on_photo_clicked(self, delivery_item, article_index):
+        article_item = delivery_item.child(article_index)
+        photo_url = getattr(article_item, "photo_url", "") if article_item else ""
+        if not photo_url:
+            return
+        ProductImageDialog(photo_url, article_item.article, self).exec()
 
     def on_article_clicked(self, article_item):
         """Persist and apply a factual article correction for one store/type."""
@@ -1122,7 +1222,7 @@ class MainWindow(QMainWindow):
             delivery.trigu_report_marketplace = supply_type
             delivery.trigu_report_supply_name = supply.name
             delivery.trigu_report_supply_status = supply.status
-            articles, sizes, locations = [], [], []
+            articles, sizes, locations, photo_urls = [], [], [], []
             sorted_items = self._sort_trigu_items(
                 items, self.trigu_category_order
             )
@@ -1131,15 +1231,23 @@ class MainWindow(QMainWindow):
                 size = str(item.get("size", "")).strip() or "0"
                 article = str(item.get("article", "")).strip()
                 article = strip_matching_article_size_suffix(article, size) or article
+                photo_url = str(
+                    item.get("photo_big", "") or item.get("photo_min", "")
+                ).strip()
                 for _ in range(quantity):
                     articles.append(article)
                     sizes.append(size)
                     locations.append(self._trigu_location(item))
+                    photo_urls.append(photo_url)
             self.tree_model.add_articles(
                 delivery, articles, sizes, locations,
                 article_transform=lambda article: get_corrected_article(
                     store_name, supply_type, article
                 ),
+                photo_urls=photo_urls,
+            )
+            self._queue_trigu_product_images(
+                supply, store_name, supply_type, items,
             )
             self.delivery_items.append(delivery)
             added_deliveries.append(delivery)
@@ -1841,6 +1949,19 @@ class MainWindow(QMainWindow):
         self.tree_model.refresh_store_display_names(self.store_display_names)
         self._sort_delivery_items()
 
+    def start_application_update(self, installer_path):
+        """Schedule a verified Windows installer after this process exits."""
+        if not sys.platform.startswith("win"):
+            raise UpdateError("Автообновление доступно только в Windows-версии.")
+        if not getattr(sys, "frozen", False):
+            raise UpdateError(
+                "Автообновление доступно только в установленной версии программы."
+            )
+        if self._shutdown_started:
+            raise UpdateError("Программа уже завершает работу.")
+        start_installer_after_exit(installer_path, sys.executable)
+        self._start_windows_shutdown()
+
     def _finish_windows_shutdown(self):
         if self._shutdown_poll_timer:
             self._shutdown_poll_timer.stop()
@@ -1853,6 +1974,7 @@ class MainWindow(QMainWindow):
     def _poll_windows_shutdown(self):
         pools_idle = (
             self.thread_pool.activeThreadCount() == 0
+            and self.image_download_pool.activeThreadCount() == 0
             and QThreadPool.globalInstance().activeThreadCount() == 0
         )
         if pools_idle:
@@ -1873,6 +1995,7 @@ class MainWindow(QMainWindow):
         self.cancel_flag.cancel()
         self.cloud_auto_timer.stop()
         self.thread_pool.clear()
+        self.image_download_pool.clear()
         QThreadPool.globalInstance().clear()
         self.hide()
         self._shutdown_dialog = QProgressDialog(

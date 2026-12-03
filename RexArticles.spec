@@ -37,6 +37,7 @@ a = Analysis(
         'indexer', 'matcher', 'manual_overrides',
         'core.paths', 'core.logger', 'core.store_manager', 'core.pdf_cache',
         'core.cancellation', 'core.json_storage', 'core.trigu_api',
+        'core.trigu_product_images',
         'core.storage_backend',
         'gui.main_window', 'gui.settings_window',
         'gui.dialogs.new_store_dialog', 'gui.dialogs.log_window',

@@ -21,6 +21,7 @@ our_datas = [
     ("styles/theme.py", "styles"),
     ("config_matcher.yaml", "."),
     ("icon.ico", "."),
+    ("app_version.txt", "."),
 ]
 
 a = Analysis(
@@ -34,7 +35,7 @@ a = Analysis(
         "indexer", "matcher", "manual_overrides",
         "core.paths", "core.logger", "core.store_manager", "core.pdf_cache",
         "core.cancellation", "core.json_storage", "core.trigu_api",
-        "core.personalization",
+        "core.personalization", "core.app_version", "core.app_update",
         "core.storage_backend",
         "gui.main_window", "gui.settings_window",
         "gui.dialogs.new_store_dialog", "gui.dialogs.log_window",

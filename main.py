@@ -68,4 +68,5 @@ if __name__ == "__main__":
         window.menuBar().addAction(quit_action)
 
     window.show()
+    QTimer.singleShot(0, window.start_daily_supply_export)
     sys.exit(app.exec())

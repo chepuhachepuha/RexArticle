@@ -40,6 +40,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $version = $env:RELEASE_TAG.TrimStart('v')
+          Set-Content -Path app_version.txt -NoNewline -Value $version
           python -m PyInstaller --noconfirm --clean RexArticles.Windows.spec
           choco install innosetup --no-progress -y
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" RexArticles.iss

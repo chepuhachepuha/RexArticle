@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from core.paths import get_data_path, resource_path
+from core.paths import get_data_path, get_settings_dir, resource_path
 from core.json_storage import atomic_write_json
 
 
@@ -22,6 +22,8 @@ PROCESSED_SUPPLIES_CONFIG_KEY = "trigu_processed_supply_numbers"
 PROCESSED_SUPPLY_REPORTS_CONFIG_KEY = "trigu_processed_supply_reports"
 SEARCH_RUNS_CONFIG_KEY = "trigu_search_runs"
 WORK_FINISHES_CONFIG_KEY = "trigu_work_finishes"
+DAILY_SUPPLY_EXPORT_DATE_CONFIG_KEY = "trigu_daily_supply_export_date"
+DAILY_SUPPLY_EXPORT_FILENAME = "поставки_магазины.txt"
 DEFAULT_MARKETPLACE_ORDER = ["WB", "OZON"]
 
 
@@ -80,6 +82,74 @@ def _normalise_category_order(value) -> list[str]:
 
 def load_api_key() -> str:
     return str(_read_config().get(TOKEN_CONFIG_KEY, "") or "").strip()
+
+
+def _local_today() -> str:
+    return datetime.now().astimezone().date().isoformat()
+
+
+def _normalise_export_date(value: str | None) -> str:
+    try:
+        return datetime.fromisoformat(str(value or "")).date().isoformat()
+    except (TypeError, ValueError):
+        return _local_today()
+
+
+def get_daily_supply_export_path() -> str:
+    """Return the stable text file beside the application's settings."""
+    return os.path.join(get_settings_dir(), DAILY_SUPPLY_EXPORT_FILENAME)
+
+
+def is_daily_supply_export_due(export_date: str | None = None) -> bool:
+    """Return whether the active-supplies export still needs today's snapshot."""
+    today = _normalise_export_date(export_date)
+    return _read_config().get(DAILY_SUPPLY_EXPORT_DATE_CONFIG_KEY) != today
+
+
+def _supply_export_line(supply: "TriguSupply") -> str:
+    name = " ".join(str(supply.name or "").split())
+    shop = " ".join(str(supply.shop or "").split())
+    return f"{name} - {shop}"
+
+
+def save_daily_supply_export(
+    supplies: list["TriguSupply"], export_date: str | None = None,
+) -> str:
+    """Atomically publish today's active-supply mapping and mark it complete."""
+    today = _normalise_export_date(export_date)
+    destination = get_daily_supply_export_path()
+    directory = os.path.dirname(destination)
+    os.makedirs(directory, exist_ok=True)
+    temporary = destination + ".tmp"
+    content = "\n".join(_supply_export_line(supply) for supply in supplies)
+    if content:
+        content += "\n"
+    try:
+        with open(temporary, "w", encoding="utf-8", newline="\n") as file:
+            file.write(content)
+        os.replace(temporary, destination)
+    except OSError:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+        raise
+
+    config = _read_config()
+    config[DAILY_SUPPLY_EXPORT_DATE_CONFIG_KEY] = today
+    atomic_write_json(get_data_path("config.json"), config)
+    return destination
+
+
+def export_daily_active_supplies(
+    client: "TriguClient | None" = None, export_date: str | None = None,
+) -> bool:
+    """Fetch and publish active supplies once after the first daily launch."""
+    if not is_daily_supply_export_due(export_date):
+        return False
+    supplies = (client or TriguClient()).list_active_supplies()
+    save_daily_supply_export(supplies, export_date)
+    return True
 
 
 def load_marketplace_order() -> list[str]:

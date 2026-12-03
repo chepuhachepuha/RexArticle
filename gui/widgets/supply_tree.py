@@ -83,7 +83,10 @@ class SupplyDeliveryItem(SupplyItem):
 class SupplyArticleItem(SupplyItem):
     """Элемент артикула (child-строка)."""
 
-    def __init__(self, article, size, location, status, parent, detected_article=None):
+    def __init__(
+        self, article, size, location, status, parent, detected_article=None,
+        photo_url="",
+    ):
         super().__init__(parent)
         self.article = article
         self.detected_article = detected_article if detected_article is not None else article
@@ -91,6 +94,7 @@ class SupplyArticleItem(SupplyItem):
         self.location = location
         self.status = status
         self.copied_file = None
+        self.photo_url = str(photo_url or "").strip()
 
     def get_display_data(self):
         return [
@@ -242,7 +246,10 @@ class SupplyTreeModel(QAbstractItemModel):
         )
         self.endResetModel()
 
-    def add_articles(self, delivery_item, articles, sizes, locations, article_transform=None):
+    def add_articles(
+        self, delivery_item, articles, sizes, locations, article_transform=None,
+        photo_urls=None,
+    ):
         """Добавляет артикулы к поставке."""
         delivery_index = self.createIndex(delivery_item.row(), 0, delivery_item)
         count = len(articles)
@@ -251,11 +258,15 @@ class SupplyTreeModel(QAbstractItemModel):
 
         self.beginInsertRows(delivery_index, 0, count - 1)
         factual_articles = []
-        for article, size, location in zip(articles, sizes, locations):
+        photo_urls = list(photo_urls or [])[:count]
+        photo_urls.extend([""] * (count - len(photo_urls)))
+        for article, size, location, photo_url in zip(
+            articles, sizes, locations, photo_urls,
+        ):
             factual_article = article_transform(article) if article_transform else article
             article_item = SupplyArticleItem(
                 factual_article, size, location, "Ожидание", delivery_item,
-                detected_article=article,
+                detected_article=article, photo_url=photo_url,
             )
             delivery_item.append_child(article_item)
             factual_articles.append(factual_article)

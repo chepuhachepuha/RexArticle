@@ -4,7 +4,7 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from core import trigu_statistics as statistics
 
@@ -64,3 +64,12 @@ class TriguStatisticsTests(unittest.TestCase):
             connection = sqlite3.connect(shop_a_database)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM orders").fetchone()[0], 1)
             connection.close()
+
+    def test_update_closes_database_connection(self):
+        connection = MagicMock()
+        connection.execute.return_value.fetchone.return_value = None
+        with patch.object(statistics, "_connection", return_value=connection):
+            statistics.update_store_statistics("Shop A", "WB-1", "WB", [{
+                "id": "1", "article": "A", "article_full": "A", "quantity": 1,
+            }], "2026-12-05")
+        connection.close.assert_called_once()

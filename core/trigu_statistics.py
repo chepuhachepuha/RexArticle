@@ -122,33 +122,37 @@ def update_store_statistics(
         return StatisticsUpdate()
     today = observed_date or _today()
     inserted = updated = 0
-    with _connection(store_name) as connection:
-        for source_item in items or []:
-            item = _normalise_item(source_item)
-            if item is None:
-                continue
-            existing = connection.execute(
-                "SELECT 1 FROM orders WHERE supply_number=? AND item_id=? AND article_full=? AND size=?",
-                (supply_number, item["item_id"], item["article_full"], item["size"]),
-            ).fetchone()
-            connection.execute("""
-                INSERT INTO orders (
-                    supply_number, item_id, article, article_full, category, size,
-                    marketplace, quantity, first_seen_date, last_seen_date
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(supply_number, item_id, article_full, size) DO UPDATE SET
-                    article=excluded.article, category=excluded.category,
-                    marketplace=excluded.marketplace, quantity=excluded.quantity,
-                    last_seen_date=excluded.last_seen_date
-            """, (
-                supply_number, item["item_id"], item["article"], item["article_full"],
-                item["category"], item["size"], str(marketplace or "").upper() or "UNKNOWN",
-                item["quantity"], today, today,
-            ))
-            if existing:
-                updated += 1
-            else:
-                inserted += 1
+    connection = _connection(store_name)
+    try:
+        with connection:
+            for source_item in items or []:
+                item = _normalise_item(source_item)
+                if item is None:
+                    continue
+                existing = connection.execute(
+                    "SELECT 1 FROM orders WHERE supply_number=? AND item_id=? AND article_full=? AND size=?",
+                    (supply_number, item["item_id"], item["article_full"], item["size"]),
+                ).fetchone()
+                connection.execute("""
+                    INSERT INTO orders (
+                        supply_number, item_id, article, article_full, category, size,
+                        marketplace, quantity, first_seen_date, last_seen_date
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(supply_number, item_id, article_full, size) DO UPDATE SET
+                        article=excluded.article, category=excluded.category,
+                        marketplace=excluded.marketplace, quantity=excluded.quantity,
+                        last_seen_date=excluded.last_seen_date
+                """, (
+                    supply_number, item["item_id"], item["article"], item["article_full"],
+                    item["category"], item["size"], str(marketplace or "").upper() or "UNKNOWN",
+                    item["quantity"], today, today,
+                ))
+                if existing:
+                    updated += 1
+                else:
+                    inserted += 1
+    finally:
+        connection.close()
     return StatisticsUpdate(inserted, updated)
 
 
@@ -171,7 +175,8 @@ def _write_csv(path: str, headers: list[str], rows) -> None:
 def export_store_csv(store_name: str) -> tuple[str, str]:
     """Publish current overall and daily rankings for one store."""
     directory = store_statistics_dir(store_name)
-    with _connection(store_name) as connection:
+    connection = _connection(store_name)
+    try:
         rating_rows = connection.execute("""
             SELECT marketplace, category, article, size,
                    COUNT(*) AS orders, SUM(quantity) AS units
@@ -186,6 +191,8 @@ def export_store_csv(store_name: str) -> tuple[str, str]:
             GROUP BY first_seen_date, marketplace, category, article, size
             ORDER BY first_seen_date DESC, orders DESC, units DESC, article COLLATE NOCASE
         """).fetchall()
+    finally:
+        connection.close()
     rating_path = os.path.join(directory, "рейтинг_товаров.csv")
     daily_path = os.path.join(directory, "заказы_по_дням.csv")
     _write_csv(rating_path, ["Площадка", "Категория", "Артикул", "Размер", "Заказов", "Единиц"], rating_rows)

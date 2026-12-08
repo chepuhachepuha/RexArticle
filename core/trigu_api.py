@@ -19,9 +19,6 @@ TOKEN_CONFIG_KEY = "trigu_api_key"
 MARKETPLACE_ORDER_CONFIG_KEY = "trigu_marketplace_order"
 CATEGORY_ORDER_CONFIG_KEY = "trigu_category_order"
 PROCESSED_SUPPLIES_CONFIG_KEY = "trigu_processed_supply_numbers"
-PROCESSED_SUPPLY_REPORTS_CONFIG_KEY = "trigu_processed_supply_reports"
-SEARCH_RUNS_CONFIG_KEY = "trigu_search_runs"
-WORK_FINISHES_CONFIG_KEY = "trigu_work_finishes"
 DAILY_SUPPLY_EXPORT_DATE_CONFIG_KEY = "trigu_daily_supply_export_date"
 DAILY_SUPPLY_EXPORT_FILENAME = "поставки_магазины.txt"
 DEFAULT_MARKETPLACE_ORDER = ["WB", "OZON"]
@@ -165,6 +162,7 @@ def load_category_order() -> list[str]:
 
 
 def load_processed_supply_numbers() -> set[str]:
+    """Return Trigu supply numbers whose print search has completed."""
     values = _read_config().get(PROCESSED_SUPPLIES_CONFIG_KEY, [])
     if not isinstance(values, list):
         return set()
@@ -186,155 +184,6 @@ def mark_supply_processed(number: str) -> set[str]:
     config[PROCESSED_SUPPLIES_CONFIG_KEY] = sorted(processed)
     atomic_write_json(get_data_path("config.json"), config)
     return processed
-
-
-def _normalise_timestamp(value) -> str:
-    try:
-        timestamp = datetime.fromisoformat(str(value or ""))
-    except (TypeError, ValueError):
-        return ""
-    return timestamp.isoformat(timespec="seconds")
-
-
-def _now_timestamp() -> str:
-    return datetime.now().astimezone().isoformat(timespec="seconds")
-
-
-def _load_timestamp_list(config_key: str) -> list[str]:
-    values = _read_config().get(config_key, [])
-    if not isinstance(values, list):
-        return []
-    return sorted({timestamp for value in values if (timestamp := _normalise_timestamp(value))})
-
-
-def load_search_runs() -> list[str]:
-    """Return the successful search starts used to build work intervals."""
-    return _load_timestamp_list(SEARCH_RUNS_CONFIG_KEY)
-
-
-def load_work_finishes() -> list[str]:
-    """Return explicit user markers that close a work interval."""
-    return _load_timestamp_list(WORK_FINISHES_CONFIG_KEY)
-
-
-def record_search_run(timestamp: str | None = None) -> str:
-    timestamp = _normalise_timestamp(timestamp) or _now_timestamp()
-    config = _read_config()
-    runs = load_search_runs()
-    if timestamp not in runs:
-        runs.append(timestamp)
-        config[SEARCH_RUNS_CONFIG_KEY] = sorted(runs)
-        atomic_write_json(get_data_path("config.json"), config)
-    return timestamp
-
-
-def mark_work_finished(timestamp: str | None = None) -> bool:
-    """Close the current interval, if a search has started since the last close."""
-    runs = load_search_runs()
-    finishes = load_work_finishes()
-    if not runs or runs[-1] <= (finishes[-1] if finishes else ""):
-        return False
-    timestamp = _normalise_timestamp(timestamp) or _now_timestamp()
-    config = _read_config()
-    if timestamp not in finishes:
-        finishes.append(timestamp)
-        config[WORK_FINISHES_CONFIG_KEY] = sorted(finishes)
-        atomic_write_json(get_data_path("config.json"), config)
-    return True
-
-
-def clear_report_history() -> None:
-    """Remove report-only history without touching API and UI preferences."""
-    config = _read_config()
-    for key in (
-        PROCESSED_SUPPLIES_CONFIG_KEY,
-        PROCESSED_SUPPLY_REPORTS_CONFIG_KEY,
-        SEARCH_RUNS_CONFIG_KEY,
-        WORK_FINISHES_CONFIG_KEY,
-    ):
-        config.pop(key, None)
-    atomic_write_json(get_data_path("config.json"), config)
-
-
-def load_processed_supply_reports() -> dict[str, dict]:
-    """Return saved immutable snapshots for completed Trigu supplies."""
-    reports = _read_config().get(PROCESSED_SUPPLY_REPORTS_CONFIG_KEY, {})
-    if not isinstance(reports, dict):
-        return {}
-    result = {}
-    for number, value in reports.items():
-        normalised_number = str(number or "").strip().upper()
-        if not normalised_number or not isinstance(value, dict):
-            continue
-        categories = value.get("categories", {})
-        if not isinstance(categories, dict):
-            categories = {}
-        normalised_categories = {}
-        for category, quantity in categories.items():
-            name = str(category or "").strip() or "Без категории"
-            try:
-                amount = max(0, int(quantity))
-            except (TypeError, ValueError):
-                continue
-            normalised_categories[name] = normalised_categories.get(name, 0) + amount
-        result[normalised_number] = {
-            "shop": str(value.get("shop", "") or "").strip() or "UNKNOWN",
-            "marketplace": str(value.get("marketplace", "") or "").strip().upper() or "UNKNOWN",
-            "categories": normalised_categories,
-        }
-        timestamp = _normalise_timestamp(value.get("search_started_at"))
-        if timestamp:
-            result[normalised_number]["search_started_at"] = timestamp
-        name = str(value.get("supply_name", "") or "").strip()
-        status = str(value.get("supply_status", "") or "").strip().casefold()
-        if name:
-            result[normalised_number]["supply_name"] = name
-        if status:
-            result[normalised_number]["supply_status"] = status
-    return result
-
-
-def save_processed_supply_report(
-    number: str, shop: str, marketplace: str, category_quantities: dict,
-    *, search_started_at: str | None = None, supply_name: str = "",
-    supply_status: str = "",
-) -> dict[str, dict]:
-    """Save a supply snapshot only once its processing has completed."""
-    number = str(number or "").strip().upper()
-    if not number:
-        return load_processed_supply_reports()
-
-    categories = {}
-    for category, quantity in (category_quantities or {}).items():
-        name = str(category or "").strip() or "Без категории"
-        try:
-            amount = max(0, int(quantity))
-        except (TypeError, ValueError):
-            continue
-        categories[name] = categories.get(name, 0) + amount
-
-    config = _read_config()
-    reports = load_processed_supply_reports()
-    reports[number] = {
-        "shop": str(shop or "").strip() or "UNKNOWN",
-        "marketplace": str(marketplace or "").strip().upper() or "UNKNOWN",
-        "categories": categories,
-    }
-    timestamp = _normalise_timestamp(search_started_at)
-    if timestamp:
-        reports[number]["search_started_at"] = timestamp
-    name = str(supply_name or "").strip()
-    status = str(supply_status or "").strip().casefold()
-    if name:
-        reports[number]["supply_name"] = name
-    if status:
-        reports[number]["supply_status"] = status
-    processed = load_processed_supply_numbers()
-    processed.add(number)
-    config[PROCESSED_SUPPLIES_CONFIG_KEY] = sorted(processed)
-    config[PROCESSED_SUPPLY_REPORTS_CONFIG_KEY] = reports
-    atomic_write_json(get_data_path("config.json"), config)
-    return reports
 
 
 def save_trigu_preferences(
@@ -391,6 +240,7 @@ class TriguSupply:
     status: str
     status_label: str
     items_count: int
+    categories: tuple[str, ...] = ()
 
 
 class TriguClient:
@@ -429,15 +279,20 @@ class TriguClient:
         except (URLError, OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
             raise TriguApiError(f"Не удалось получить данные Trigu: {error}") from error
 
-    def list_active_supplies(self) -> list[TriguSupply]:
+    def list_active_supplies(self, *, include_categories: bool = False) -> list[TriguSupply]:
+        """List active supplies, optionally including their product categories."""
         result = []
         seen_numbers = set()
         for marketplace in ("wb", "ozon"):
             page = 1
             while True:
-                response = self._request({
-                    "marketplace": marketplace, "page": page, "limit": 200,
-                })
+                parameters = {
+                    "marketplace": marketplace, "page": page,
+                    "limit": 25 if include_categories else 200,
+                }
+                if include_categories:
+                    parameters["include"] = "items"
+                response = self._request(parameters)
                 for item in response.get("data", []):
                     number = str(item.get("number", ""))
                     if not number or number in seen_numbers:
@@ -451,6 +306,12 @@ class TriguClient:
 
     @staticmethod
     def _supply_from_data(item: dict, fallback_marketplace: str = "") -> TriguSupply:
+        categories = sorted({
+            str(product.get("category", "") or "").strip()
+            for product in item.get("items", [])
+            if isinstance(product, dict)
+            and str(product.get("category", "") or "").strip()
+        }, key=str.casefold)
         return TriguSupply(
             number=str(item.get("number", "")),
             name=str(item.get("name", "")),
@@ -459,6 +320,7 @@ class TriguClient:
             status=str(item.get("status", "")),
             status_label=str(item.get("status_label", "")),
             items_count=int(item.get("items_count", 0) or 0),
+            categories=tuple(categories),
         )
 
     def get_supply(self, number: str) -> TriguSupply | None:

@@ -4,10 +4,11 @@ import json
 import shutil
 import sys
 import re
+import time
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QToolBar, QWidget, QVBoxLayout, QHBoxLayout,
     QPushButton, QToolButton, QFrame, QLabel, QFileDialog, QMessageBox, QSizePolicy,
-    QDialog, QProgressDialog, QLineEdit, QDialogButtonBox,
+    QDialog, QLineEdit, QDialogButtonBox,
 )
 from PySide6.QtCore import (
     Qt, QUrl, QRunnable, QThreadPool, Signal, QObject, Slot,
@@ -17,6 +18,7 @@ from PySide6.QtGui import QAction, QDesktopServices
 from core.paths import get_data_path
 from core.json_storage import atomic_write_json
 from core.cancellation import CancellationToken, OperationCancelled
+from core.logger import log_event
 from core.app_update import UpdateError, start_installer_after_exit
 from core.personalization import (
     normalise_store_suffix_exclusions,
@@ -28,7 +30,6 @@ from gui.widgets.supply_tree import (
 from gui.widgets.override_delegate import OverrideButtonDelegate
 from gui.dialogs.parse_progress_dialog import ParseProgressDialog
 from gui.dialogs.load_supplies_dialog import LoadSuppliesDialog
-from gui.dialogs.trigu_report_dialog import TriguReportDialog
 from gui.dialogs.product_image_dialog import ProductImageDialog
 from core.store_manager import load_stores, save_stores, get_type_data
 from core.storage_backend import NetworkReadError, copy_resource
@@ -48,16 +49,16 @@ from matcher import get_matcher_for_store
 from manual_overrides import get_override, set_override, set_overrides
 from article_corrections import get_corrected_article, set_article_correction
 from core.trigu_api import (
-    TriguApiError, TriguClient, load_category_order,
-    load_marketplace_order, load_processed_supply_numbers,
-    load_processed_supply_reports, load_search_runs, load_work_finishes,
-    mark_supply_processed, mark_work_finished, record_search_run,
-    register_categories, save_processed_supply_report, clear_report_history,
-    export_daily_active_supplies,
+    TriguApiError, TriguClient, load_category_order, load_marketplace_order,
+    mark_supply_processed, register_categories, export_daily_active_supplies,
 )
 from core.ozon_sizes import strip_matching_article_size_suffix
 from core.trigu_product_images import (
     download_supply_product_images, should_download_product_images,
+)
+from core.trigu_statistics import (
+    export_store_csv, is_statistics_due, mark_statistics_completed,
+    statistics_root, update_store_statistics,
 )
 
 
@@ -423,6 +424,64 @@ class DailySupplyExportWorker(QRunnable):
             self.signals.error.emit(f"Непредвиденная ошибка: {error}")
 
 
+class TriguStatisticsSignals(QObject):
+    completed = Signal(bool, int, int, int)
+    error = Signal(str)
+
+
+class TriguStatisticsWorker(QRunnable):
+    """Collect active Trigu positions slowly, without touching the import UI."""
+
+    REQUEST_PAUSE_SECONDS = 0.15
+
+    def __init__(self):
+        super().__init__()
+        self.setAutoDelete(True)
+        self.signals = TriguStatisticsSignals()
+
+    @Slot()
+    def run(self):
+        if not is_statistics_due():
+            self.signals.completed.emit(False, 0, 0, 0)
+            return
+        try:
+            client = TriguClient()
+            supplies = client.list_active_supplies()
+        except (OSError, TriguApiError) as error:
+            self.signals.error.emit(str(error))
+            return
+
+        inserted = updated = failed = 0
+        touched_stores = set()
+        for supply in supplies:
+            try:
+                items = client.get_supply_items(supply.number)
+                result = update_store_statistics(
+                    supply.shop, supply.number, supply.marketplace, items,
+                )
+                inserted += result.inserted_orders
+                updated += result.updated_orders
+                touched_stores.add(supply.shop or "UNKNOWN")
+            except (OSError, TriguApiError) as error:
+                failed += 1
+                log_event(
+                    "STATISTICS", "Не удалось получить состав поставки",
+                    level="WARNING", number=supply.number, store=supply.shop,
+                    marketplace=supply.marketplace, error=error,
+                )
+            time.sleep(self.REQUEST_PAUSE_SECONDS)
+
+        try:
+            for store_name in touched_stores:
+                export_store_csv(store_name)
+            if not failed:
+                mark_statistics_completed()
+        except OSError as error:
+            self.signals.error.emit(str(error))
+            return
+        self.signals.completed.emit(not failed, inserted, updated, failed)
+
+
 class TriguImageDownloadSignals(QObject):
     completed = Signal(str, int, int)
 
@@ -495,6 +554,11 @@ class SearchWorker(QRunnable):
     def _process_delivery(self, delivery_item):
         store_name = delivery_item.store_name
         supply_type = delivery_item.supply_type
+        supply_name = _pdf_name_without_suffix(delivery_item.pdf_path)
+        started = time.perf_counter()
+        found_count = 0
+        missing_count = 0
+        copy_error_count = 0
         index_store_name = f"{store_name}_{supply_type}"
 
         type_data = get_type_data(store_name, supply_type)
@@ -520,6 +584,12 @@ class SearchWorker(QRunnable):
         )
         output_folder = os.path.join(base_output_folder, folder_name)
         os.makedirs(output_folder, exist_ok=True)
+        log_event(
+            "SEARCH", "Начат поиск принтов по поставке",
+            supply=supply_name, store=store_name, marketplace=supply_type,
+            positions=delivery_item.child_count(), matcher=type_data.get("matcher"),
+            output=output_folder,
+        )
 
         not_found_items = []
         delivery_item.index_warning = False
@@ -605,10 +675,11 @@ class SearchWorker(QRunnable):
                         base_name = _result_file_base_name(
                             file, article, manual_override_path
                         )
+                        safe_size = _safe_filename_component(size, "", 50)
                         if location == "СПИНА":
-                            suffix = f"[{size} СПИНА]" if size else "[СПИНА]"
+                            suffix = f"[{safe_size} СПИНА]" if safe_size else "[СПИНА]"
                         else:
-                            suffix = f"[{size}]" if size else ""
+                            suffix = f"[{safe_size}]" if safe_size else ""
 
                         if suffix:
                             numbered_name = f"{i+1}. {base_name} {suffix}{ext}"
@@ -631,17 +702,26 @@ class SearchWorker(QRunnable):
                             delivery_item, i, target_path
                         )
                         copied = True
+                        found_count += 1
                         break
                     except OperationCancelled:
                         raise
                     except Exception as error:
                         last_error = error
+                        copy_error_count += 1
+                        log_event(
+                            "SEARCH", "Ошибка копирования принта",
+                            level="ERROR", supply=supply_name, store=store_name,
+                            marketplace=supply_type, article=article, size=size,
+                            location=location, source=file, error=error,
+                        )
                         print(f"[ПОИСК] Ошибка копирования {file}: {error}")
                         if isinstance(error, FileNotFoundError):
                             remove_missing_path_from_index(index_store_name, file)
 
                 if not copied:
                     not_found_items.append((i + 1, article, size, location))
+                    missing_count += 1
                     self.signals.article_status.emit(
                         delivery_item, i,
                         "Ошибка WebDAV"
@@ -652,12 +732,34 @@ class SearchWorker(QRunnable):
                         f"[ПОИСК] Ни один найденный файл не скопирован для "
                         f"{article}: {last_error}"
                     )
+                    log_event(
+                        "SEARCH", "Принт не добавлен в результат",
+                        level="WARNING", supply=supply_name, store=store_name,
+                        marketplace=supply_type, article=article, size=size,
+                        location=location, reason="ошибка копирования",
+                        error=last_error,
+                    )
             else:
                 not_found_items.append((i + 1, article, size, location))
+                missing_count += 1
                 self.signals.article_status.emit(delivery_item, i, "Не найден")
+                log_event(
+                    "SEARCH", "Принт не найден",
+                    level="WARNING", supply=supply_name, store=store_name,
+                    marketplace=supply_type, article=article, size=size,
+                    location=location, reason="совпадений нет",
+                )
 
         _sync_not_found_file(
             output_folder, not_found_items, cancel_token=self.cancel_token
+        )
+        log_event(
+            "SEARCH", "Поиск по поставке завершён",
+            supply=supply_name, store=store_name, marketplace=supply_type,
+            found=found_count, missing=missing_count,
+            copy_errors=copy_error_count,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+            output=output_folder,
         )
         self.signals.delivery_finished.emit(delivery_item)
 
@@ -687,6 +789,7 @@ class MainWindow(QMainWindow):
         self._shutdown_poll_timer = None
         self._shutdown_deadline_timer = None
         self._daily_supply_export_worker = None
+        self._trigu_statistics_worker = None
 
         self.pdf_files = []
         self.delivery_items = []
@@ -725,6 +828,35 @@ class MainWindow(QMainWindow):
         self._daily_supply_export_worker = None
         print(f"[TRIGU] Ежедневный файл поставок не обновлён: {error}")
 
+    def start_daily_trigu_statistics(self):
+        """Start the private daily order-statistics collection after UI startup."""
+        if self._shutdown_started or self._trigu_statistics_worker:
+            return
+        worker = TriguStatisticsWorker()
+        worker.signals.completed.connect(self._on_trigu_statistics_completed)
+        worker.signals.error.connect(self._on_trigu_statistics_error)
+        self._trigu_statistics_worker = worker
+        self.thread_pool.start(worker)
+
+    def _on_trigu_statistics_completed(self, complete, inserted, updated, failed):
+        self._trigu_statistics_worker = None
+        if inserted or updated or failed:
+            log_event(
+                "STATISTICS", "Ежедневный сбор статистики завершён",
+                complete=complete, inserted_orders=inserted,
+                updated_orders=updated, failed_supplies=failed,
+                output=statistics_root(),
+            )
+            print(
+                "[STATISTICS] Сбор завершён: "
+                f"новых {inserted}, обновлённых {updated}, ошибок {failed}"
+            )
+
+    def _on_trigu_statistics_error(self, error):
+        self._trigu_statistics_worker = None
+        log_event("STATISTICS", "Ежедневный сбор статистики не завершён", level="ERROR", error=error)
+        print(f"[STATISTICS] Сбор не завершён: {error}")
+
     def _queue_trigu_product_images(self, supply, store_name, marketplace, items):
         if self._shutdown_started or not should_download_product_images(store_name):
             return
@@ -751,10 +883,21 @@ class MainWindow(QMainWindow):
                     config = json.load(f)
             except (OSError, json.JSONDecodeError):
                 config = {}
+        removed_report_data = any(
+            config.pop(key, None) is not None
+            for key in (
+                "trigu_processed_supply_reports",
+                "trigu_search_runs",
+                "trigu_work_finishes",
+                "trigu_report_schema_version",
+                "trigu_report_catalogs",
+                "trigu_report_profiles",
+            )
+        )
         configured_output_folder = config.get("output_folder", "")
         self.output_folder = _normalise_output_folder(configured_output_folder)
         token_removed = config.pop("yandex_oauth_token", None) is not None
-        if token_removed and sys.platform.startswith("win"):
+        if removed_report_data or (token_removed and sys.platform.startswith("win")):
             atomic_write_json(self.config_file, config)
         self.auto_expand_delivery = bool(
             config.get("personalization_auto_expand_delivery", True)
@@ -952,15 +1095,6 @@ class MainWindow(QMainWindow):
         self.settings_action.triggered.connect(self.open_settings)
         self.settings_button = add_action_button(self.settings_action)
 
-        self.report_action = QAction("📊", self)
-        self.report_action.setToolTip("Отчёт по поставкам Trigu")
-        self.report_action.triggered.connect(self.open_trigu_report)
-        self.report_button = QToolButton(toolbar_content)
-        self.report_button.setDefaultAction(self.report_action)
-        self.report_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        toolbar_layout.addWidget(self.report_button)
-        QTimer.singleShot(0, self._resize_report_button)
-
         toolbar_layout.addStretch()
 
         self.path_button = QPushButton()
@@ -971,97 +1105,6 @@ class MainWindow(QMainWindow):
         self.path_button.clicked.connect(self.change_output_path)
         self._update_path_button_text()
         toolbar_layout.addWidget(self.path_button)
-
-    def _resize_report_button(self):
-        """Keep the compact report control at three quarters of Settings."""
-        size = self.settings_button.sizeHint()
-        self.report_button.setFixedSize(
-            max(24, round(size.width() * 0.75)),
-            max(24, round(size.height() * 0.75)),
-        )
-
-    @staticmethod
-    def _trigu_category_quantities(items):
-        quantities = {}
-        for item in items:
-            category = str(item.get("category", "") or "").strip() or "Без категории"
-            try:
-                quantity = max(1, int(item.get("quantity", 1) or 1))
-            except (TypeError, ValueError):
-                quantity = 1
-            quantities[category] = quantities.get(category, 0) + quantity
-        return quantities
-
-    def open_trigu_report(self):
-        """Show processed supplies, recovering legacy rows where API permits."""
-        reports = load_processed_supply_reports()
-        missing_numbers = sorted(load_processed_supply_numbers() - set(reports))
-        unavailable_count = 0
-        if missing_numbers:
-            progress = QProgressDialog(
-                "Восстановление истории поставок Trigu…", "Отмена", 0,
-                len(missing_numbers), self,
-            )
-            progress.setWindowTitle("Отчёт по поставкам")
-            progress.setWindowModality(Qt.WindowModality.WindowModal)
-            progress.show()
-            client = TriguClient()
-            for index, number in enumerate(missing_numbers, start=1):
-                QApplication.processEvents()
-                if progress.wasCanceled():
-                    unavailable_count += len(missing_numbers) - index + 1
-                    break
-                try:
-                    supply = client.get_supply(number)
-                    if supply is None:
-                        unavailable_count += 1
-                    else:
-                        items = client.get_supply_items(number)
-                        reports = save_processed_supply_report(
-                            number, supply.shop, supply.marketplace,
-                            self._trigu_category_quantities(items),
-                            supply_name=supply.name,
-                            supply_status=supply.status,
-                        )
-                except (OSError, TriguApiError):
-                    unavailable_count += 1
-                progress.setValue(index)
-            progress.close()
-        dialog = TriguReportDialog(
-            reports, load_search_runs(), load_work_finishes(), unavailable_count, self,
-        )
-        dialog.work_finished.connect(lambda: self._finish_report_work(dialog))
-        dialog.history_cleared.connect(lambda: self._clear_report_history(dialog))
-        dialog.exec()
-
-    def _finish_report_work(self, dialog):
-        try:
-            if not mark_work_finished():
-                QMessageBox.information(
-                    dialog, "Завершение работы",
-                    "После последнего завершения ещё не было запуска поиска.",
-                )
-                return
-        except OSError as error:
-            QMessageBox.critical(dialog, "Завершение работы", f"Не удалось сохранить границу: {error}")
-            return
-        dialog.set_work_finished(load_work_finishes())
-
-    def _clear_report_history(self, dialog):
-        try:
-            clear_report_history()
-        except OSError as error:
-            QMessageBox.critical(dialog, "Очистить историю", f"Не удалось очистить историю: {error}")
-            return
-        dialog.set_history_cleared()
-
-    @staticmethod
-    def _record_report_search_run(deliveries):
-        timestamp = record_search_run()
-        for delivery_item in deliveries:
-            if getattr(delivery_item, "trigu_number", ""):
-                delivery_item.trigu_report_search_started_at = timestamp
-        return timestamp
 
     def _update_path_button_text(self):
         path = self.output_folder
@@ -1192,8 +1235,17 @@ class MainWindow(QMainWindow):
             try:
                 items = client.get_supply_items(supply.number)
             except TriguApiError as error:
+                log_event(
+                    "TRIGU", "Не удалось получить состав поставки",
+                    level="ERROR", number=supply.number, error=error,
+                )
                 QMessageBox.warning(self, "Trigu API", f"{supply.number}: {error}")
                 continue
+            log_event(
+                "TRIGU", "Получен состав поставки",
+                number=supply.number, supply=supply.name, store=store_name,
+                marketplace=supply_type, items=len(items),
+            )
             prepared.append((supply, store_name, supply_type, type_data, items))
 
         categories = {
@@ -1217,11 +1269,6 @@ class MainWindow(QMainWindow):
                 self._display_store_name(store_name),
             )
             delivery.trigu_number = supply.number
-            delivery.trigu_report_categories = self._trigu_category_quantities(items)
-            delivery.trigu_report_shop = store_name
-            delivery.trigu_report_marketplace = supply_type
-            delivery.trigu_report_supply_name = supply.name
-            delivery.trigu_report_supply_status = supply.status
             articles, sizes, locations, photo_urls = [], [], [], []
             sorted_items = self._sort_trigu_items(
                 items, self.trigu_category_order
@@ -1251,6 +1298,11 @@ class MainWindow(QMainWindow):
             )
             self.delivery_items.append(delivery)
             added_deliveries.append(delivery)
+            log_event(
+                "TRIGU", "Поставка добавлена в очередь",
+                number=supply.number, supply=delivery_name, store=store_name,
+                marketplace=supply_type, positions=len(articles),
+            )
 
         self._sort_delivery_items()
         for delivery in added_deliveries:
@@ -1322,6 +1374,10 @@ class MainWindow(QMainWindow):
                     continue
 
             self.pdf_files.append(pdf_path)
+            log_event(
+                "PARSE", "PDF добавлен в обработку",
+                pdf=pdf_path, store=store_name, marketplace=supply_type,
+            )
 
             delivery_item = self.tree_model.add_delivery(
                 pdf_path,
@@ -1397,6 +1453,14 @@ class MainWindow(QMainWindow):
         # Обновляем диалог прогресса
         if self.parse_dialog:
             self.parse_dialog.on_file_completed(delivery_item.pdf_path)
+        log_event(
+            "PARSE", "Разбор поставки завершён",
+            supply=_pdf_name_without_suffix(delivery_item.pdf_path),
+            store=delivery_item.store_name,
+            marketplace=delivery_item.supply_type,
+            articles=len(articles), sizes=len(sizes),
+            result="пусто" if not articles else "готово",
+        )
 
     def _on_parse_error(self, delivery_item, error_message):
         """Ошибка парсинга."""
@@ -1404,6 +1468,14 @@ class MainWindow(QMainWindow):
             return
 
         self.tree_model.update_delivery_status(delivery_item, "Ошибка")
+        log_event(
+            "PARSE", "Ошибка разбора поставки",
+            level="ERROR",
+            supply=_pdf_name_without_suffix(delivery_item.pdf_path),
+            store=delivery_item.store_name,
+            marketplace=delivery_item.supply_type,
+            error=error_message,
+        )
         QMessageBox.warning(
             self, "Ошибка парсинга",
             f"Не удалось распарсить {os.path.basename(delivery_item.pdf_path)}:\n{error_message}"
@@ -1762,6 +1834,10 @@ class MainWindow(QMainWindow):
             return
         self.is_searching = False
         self._set_actions_enabled(True)
+        log_event(
+            "INDEX", "Ошибка обновления индексов",
+            level="ERROR", error=error_message,
+        )
         QMessageBox.critical(self, "Ошибка", f"Ошибка обновления индексов:\n{error_message}")
 
     # ============================================
@@ -1814,7 +1890,11 @@ class MainWindow(QMainWindow):
             return
 
         self.is_searching = True
-        self._record_report_search_run(self.delivery_items)
+        log_event(
+            "SEARCH", "Запущен поиск по всем поставкам",
+            deliveries=len(self.delivery_items), stores=len(unique_stores),
+            output=self.output_folder,
+        )
         self._set_actions_enabled(False)
         if not unique_stores:
             self._on_index_finished()
@@ -1830,9 +1910,12 @@ class MainWindow(QMainWindow):
         self.run_action.setEnabled(enabled)
         self.clear_action.setEnabled(enabled)
         self.settings_action.setEnabled(enabled)
-        self.report_action.setEnabled(enabled)
 
     def _on_index_finished(self):
+        log_event(
+            "SEARCH", "Индексы готовы, начинается поиск принтов",
+            deliveries=len(self.delivery_items),
+        )
         for delivery_item in self.delivery_items:
             for i in range(delivery_item.child_count()):
                 self.tree_model.update_article_status(delivery_item, i, "Ожидание")
@@ -1887,30 +1970,12 @@ class MainWindow(QMainWindow):
         trigu_number = getattr(delivery_item, "trigu_number", "")
         if trigu_number:
             try:
-                categories = getattr(delivery_item, "trigu_report_categories", None)
-                if categories is None:
-                    mark_supply_processed(trigu_number)
-                else:
-                    save_processed_supply_report(
-                        trigu_number,
-                        getattr(delivery_item, "trigu_report_shop", delivery_item.store_name),
-                        getattr(
-                            delivery_item, "trigu_report_marketplace",
-                            delivery_item.supply_type,
-                        ),
-                        categories,
-                        search_started_at=getattr(
-                            delivery_item, "trigu_report_search_started_at", None,
-                        ),
-                        supply_name=getattr(
-                            delivery_item, "trigu_report_supply_name", "",
-                        ),
-                        supply_status=getattr(
-                            delivery_item, "trigu_report_supply_status", "",
-                        ),
-                    )
+                mark_supply_processed(trigu_number)
             except OSError as error:
-                print(f"[TRIGU] Не удалось сохранить историю поставки: {error}")
+                log_event(
+                    "TRIGU", "Не удалось сохранить историю поставки",
+                    level="ERROR", number=trigu_number, error=error,
+                )
 
     def _on_search_finished(self):
         if self._shutdown_started:
@@ -1922,6 +1987,10 @@ class MainWindow(QMainWindow):
         )
         if self.open_results_folder and os.path.isdir(results_folder):
             QDesktopServices.openUrl(QUrl.fromLocalFile(results_folder))
+        log_event(
+            "SEARCH", "Обработка всех поставок завершена",
+            deliveries=len(self.delivery_items), output=results_folder,
+        )
         QMessageBox.information(self, "Готово", "Обработка всех поставок завершена")
 
     def _on_search_error(self, error_message):
@@ -1929,6 +1998,10 @@ class MainWindow(QMainWindow):
             return
         self.is_searching = False
         self._set_actions_enabled(True)
+        log_event(
+            "SEARCH", "Поиск завершился с ошибкой",
+            level="ERROR", error=error_message,
+        )
         QMessageBox.critical(self, "Ошибка", f"Ошибка поиска:\n{error_message}")
 
     # ============================================

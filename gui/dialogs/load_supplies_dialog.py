@@ -1,8 +1,10 @@
 """Choose deliveries from Trigu or load PDF files locally."""
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QColor
+import re
+
+from PySide6.QtCore import QEvent, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (
     QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QLabel, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout,
@@ -65,6 +67,91 @@ class _SelectionHeader(QHeaderView):
         super().mouseReleaseEvent(event)
 
 
+class _CategoryFilterCombo(QComboBox):
+    """Drop-down multi-select that keeps its popup open while ticking items."""
+
+    selection_changed = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setModel(QStandardItemModel(self))
+        self.setEditable(True)
+        self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.lineEdit().setReadOnly(True)
+        self.lineEdit().setPlaceholderText("Все категории")
+        self.view().viewport().installEventFilter(self)
+
+    def set_categories(self, categories):
+        self.model().clear()
+        for category in categories:
+            item = QStandardItem(category)
+            item.setData(category.casefold(), Qt.ItemDataRole.UserRole)
+            item.setFlags(
+                Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable
+                | Qt.ItemFlag.ItemIsUserCheckable
+            )
+            item.setData(Qt.CheckState.Unchecked, Qt.ItemDataRole.CheckStateRole)
+            self.model().appendRow(item)
+        self._update_summary()
+
+    def selected_categories(self):
+        return {
+            str(self.model().item(row).data(Qt.ItemDataRole.UserRole))
+            for row in range(self.model().rowCount())
+            if self.model().item(row).checkState() == Qt.CheckState.Checked
+        }
+
+    def set_category_checked(self, category, checked=True):
+        category = str(category or "").casefold()
+        for row in range(self.model().rowCount()):
+            item = self.model().item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == category:
+                item.setCheckState(
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+                self._update_summary()
+                self.selection_changed.emit()
+                return
+
+    def _toggle_category(self, index):
+        item = self.model().itemFromIndex(index)
+        if item is None:
+            return
+        item.setCheckState(
+            Qt.CheckState.Unchecked
+            if item.checkState() == Qt.CheckState.Checked
+            else Qt.CheckState.Checked
+        )
+        self._update_summary()
+        self.selection_changed.emit()
+
+    def eventFilter(self, watched, event):
+        if (
+            watched is self.view().viewport()
+            and event.type() == QEvent.Type.MouseButtonRelease
+            and event.button() == Qt.MouseButton.LeftButton
+        ):
+            index = self.view().indexAt(event.position().toPoint())
+            if index.isValid():
+                self._toggle_category(index)
+                return True
+        return super().eventFilter(watched, event)
+
+    def _update_summary(self):
+        selected = [
+            self.model().item(row).text()
+            for row in range(self.model().rowCount())
+            if self.model().item(row).checkState() == Qt.CheckState.Checked
+        ]
+        if not selected:
+            text = "Все категории"
+        elif len(selected) == 1:
+            text = selected[0]
+        else:
+            text = f"Выбрано: {len(selected)}"
+        self.lineEdit().setText(text)
+        self.setToolTip(", ".join(selected) if selected else "Все категории")
+
 class LoadSuppliesDialog(QDialog):
     def __init__(self, parent=None, *, auto_load=True):
         super().__init__(parent)
@@ -88,34 +175,51 @@ class LoadSuppliesDialog(QDialog):
         trigu_tab = QWidget()
         trigu_layout = QVBoxLayout(trigu_tab)
         filters = QHBoxLayout()
-        filters.addWidget(QLabel("Магазин:"))
+        filters.setSpacing(10)
+
+        def add_filter(label, widget):
+            block = QWidget()
+            block_layout = QVBoxLayout(block)
+            block_layout.setContentsMargins(0, 0, 0, 0)
+            block_layout.setSpacing(3)
+            block_layout.addWidget(QLabel(label))
+            block_layout.addWidget(widget)
+            filters.addWidget(block)
+
         self.shop_filter = QComboBox()
         self.shop_filter.setFixedWidth(FILTER_COMBO_WIDTH)
         self.shop_filter.currentTextChanged.connect(self._apply_filters)
-        filters.addWidget(self.shop_filter)
-        filters.addWidget(QLabel("Статус:"))
+        add_filter("Магазин", self.shop_filter)
         self.status_filter = QComboBox()
         self.status_filter.setFixedWidth(FILTER_COMBO_WIDTH)
         self.status_filter.currentTextChanged.connect(self._apply_filters)
-        filters.addWidget(self.status_filter)
-        filters.addWidget(QLabel("Площадка:"))
+        add_filter("Статус", self.status_filter)
+        self.category_filter = _CategoryFilterCombo()
+        self.category_filter.setFixedWidth(FILTER_COMBO_WIDTH)
+        self.category_filter.selection_changed.connect(self._apply_filters)
+        add_filter("Категория", self.category_filter)
         self.marketplace_filter = QComboBox()
         self.marketplace_filter.setFixedWidth(FILTER_COMBO_WIDTH)
         self.marketplace_filter.addItem("Все", "")
         self.marketplace_filter.addItem("WB", "WB")
         self.marketplace_filter.addItem("Ozon", "OZON")
         self.marketplace_filter.currentIndexChanged.connect(self._apply_filters)
-        filters.addWidget(self.marketplace_filter)
+        add_filter("Площадка", self.marketplace_filter)
         self.name_search = QLineEdit()
         self.name_search.setPlaceholderText("Поиск по названию поставки")
         self.name_search.setClearButtonEnabled(True)
         self.name_search.setFixedWidth(SUPPLY_SEARCH_WIDTH)
         self.name_search.textChanged.connect(self._apply_filters)
-        filters.addWidget(self.name_search)
+        add_filter("Поиск", self.name_search)
         filters.addStretch()
         refresh = QPushButton("Обновить")
         refresh.clicked.connect(self._load_trigu)
-        filters.addWidget(refresh)
+        refresh_block = QWidget()
+        refresh_layout = QVBoxLayout(refresh_block)
+        refresh_layout.setContentsMargins(0, 0, 0, 0)
+        refresh_layout.addStretch()
+        refresh_layout.addWidget(refresh)
+        filters.addWidget(refresh_block)
         trigu_layout.addLayout(filters)
         splitter = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, 7)
@@ -195,8 +299,11 @@ class LoadSuppliesDialog(QDialog):
             QTimer.singleShot(0, self._load_trigu)
 
     def _load_trigu(self):
+        self.trigu_status.setText("Получаем активные поставки из Trigu…")
         try:
-            self._supplies = TriguClient().list_active_supplies()
+            self._supplies = TriguClient().list_active_supplies(
+                include_categories=True,
+            )
         except TriguApiError as error:
             self.trigu_status.setText(str(error))
             answer = QMessageBox.question(
@@ -219,8 +326,23 @@ class LoadSuppliesDialog(QDialog):
         self.shop_filter.clear(); self.shop_filter.addItem("Все")
         self.status_filter.clear()
         self.status_filter.addItem("Все", "")
-        self.status_filter.addItem("Формируется", "forming")
-        self.status_filter.addItem("В работе", "production")
+        statuses = {}
+        for supply in self._supplies:
+            status = str(supply.status or "").strip().casefold()
+            if status:
+                statuses.setdefault(status, self._status_text(supply))
+        status_order = {"forming": 0, "production": 1}
+        for status, label in sorted(
+            statuses.items(),
+            key=lambda item: (status_order.get(item[0], 2), item[1].casefold()),
+        ):
+            self.status_filter.addItem(label, status)
+        categories = {
+            category
+            for supply in self._supplies
+            for category in supply.categories
+        }
+        self.category_filter.set_categories(sorted(categories, key=str.casefold))
         self.shop_filter.addItems(sorted({item.shop for item in self._supplies}, key=str.casefold))
         self.shop_filter.blockSignals(False)
         self.status_filter.blockSignals(False)
@@ -231,7 +353,20 @@ class LoadSuppliesDialog(QDialog):
         return {
             "forming": "Формируется",
             "production": "В работе",
+            "deliversc": "Доставка в СЦ",
+            "sorting": "Сортируется",
+            "ready": "Готова к отгрузке",
+            "delivery": "В доставке",
+            "dogruzka": "Догрузка",
+            "done": "Завершена",
         }.get(status.status, status.status_label or status.status)
+
+    @staticmethod
+    def _matches_name_query(name, query):
+        """Match all entered words in any order against a supply name."""
+        words = [word for word in re.split(r"[\s+]+", str(query).casefold()) if word]
+        name = str(name or "").casefold()
+        return all(word in name for word in words)
 
     @classmethod
     def _supply_values(cls, item):
@@ -260,14 +395,18 @@ class LoadSuppliesDialog(QDialog):
     def _apply_filters(self):
         shop = self.shop_filter.currentText()
         status = self.status_filter.currentData() or ""
+        categories = self.category_filter.selected_categories()
         marketplace = self.marketplace_filter.currentData() or ""
-        name_query = self.name_search.text().casefold().strip()
+        name_query = self.name_search.text()
         items = self._sort_supplies([
             item for item in self._supplies
             if (shop == "Все" or item.shop == shop)
-            and (not status or item.status == status)
+            and (not status or str(item.status or "").casefold() == status)
+            and (not categories or any(
+                str(value).casefold() in categories for value in item.categories
+            ))
             and (not marketplace or item.marketplace.upper() == marketplace)
-            and (not name_query or name_query in item.name.casefold())
+            and self._matches_name_query(item.name, name_query)
         ])
         self._updating_table = True
         self.table.setRowCount(len(items))

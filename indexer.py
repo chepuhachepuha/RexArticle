@@ -13,6 +13,7 @@ from datetime import datetime
 
 from core.paths import get_data_dir
 from core.network_paths import is_network_path, network_operation
+from core.logger import format_bytes, log_event
 
 
 def is_yandex_uri(path: str) -> bool:
@@ -37,6 +38,17 @@ class NetworkScanError(OSError):
 
 def _get_db_path() -> str:
     return os.path.join(INDEX_DIR, DB_FILENAME)
+
+
+def _database_size_bytes() -> int:
+    """Return the SQLite database footprint including WAL sidecar files."""
+    total = 0
+    for path in (_get_db_path(), _get_db_path() + "-wal", _get_db_path() + "-shm"):
+        try:
+            total += os.path.getsize(path)
+        except OSError:
+            continue
+    return total
 
 
 def _get_legacy_index_path(store_name: str) -> str:
@@ -636,6 +648,11 @@ def update_source_index(
     cancel_token=None,
 ) -> bool:
     spec = normalise_source(source_type, path)
+    log_event(
+        "INDEX", "Начато обновление индекса",
+        source=spec["path"], source_type=spec["source"],
+        forced=force_full,
+    )
     if spec["source"] == "yandex":
         return _update_yandex_source_index(
             spec, force=force_full, progress_callback=progress_callback,
@@ -651,6 +668,10 @@ def update_source_index(
     if network and state and not force_full:
         get_index_for_source(spec["source"], spec["path"])
         print(f"[INDEX] Общий сетевой индекс используется без обхода: {spec['path']}")
+        log_event(
+            "INDEX", "Сетевой индекс использован без обхода",
+            source=spec["path"], level="INFO",
+        )
         return False
     with network_operation(spec["path"]):
         source_available = os.path.isdir(spec["path"])
@@ -664,6 +685,10 @@ def update_source_index(
             print(
                 f"[INDEX] Источник временно недоступен, сохранён индекс: "
                 f"{spec['path']}"
+            )
+            log_event(
+                "INDEX", "Источник недоступен, сохранён прежний индекс",
+                level="WARNING", source=spec["path"], source_type=spec["source"],
             )
             return False
         raise FileNotFoundError(spec["path"])
@@ -749,6 +774,19 @@ def update_source_index(
         f"[INDEX] {mode}: {spec['path']} · +{len(added)} ~{len(changed)} "
         f"-{len(removed)}, файлов {len(new_files)}, каталогов {checked}, "
         f"переиспользовано {reused} за {elapsed:.0f} мс"
+    )
+    log_event(
+        "INDEX", "Индекс обновлён",
+        source=spec["path"], source_type=spec["source"], mode=mode,
+        added=len(added), changed=len(changed), removed=len(removed),
+        files=len(new_files),
+        articles=len({
+            str(info.get("article", "")).strip()
+            for info in new_files.values()
+            if str(info.get("article", "")).strip()
+        }),
+        directories=checked, reused=reused, duration_ms=round(elapsed),
+        database_size=format_bytes(_database_size_bytes()),
     )
     return bool(added or changed or removed or not snapshot_ready)
 

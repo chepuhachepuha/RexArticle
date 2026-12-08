@@ -231,12 +231,69 @@ class KristabellMatcher(BaseMatcher):
         )
 
 
+class SellerMatcher(BaseMatcher):
+    """Find Seller prints whose filename identifies one of two size ranges."""
+
+    SMALL_RANGE = "128-140"
+    LARGE_RANGE = "146-158"
+    SMALL_CATEGORY_MARKERS = ("костюм", "шорты")
+
+    @classmethod
+    def _split_seller_article(cls, article, fallback_size):
+        """Return category, print article and embedded size from Seller input."""
+        parts = [part.strip() for part in str(article or "").split("/")]
+        if len(parts) < 2 or not parts[0] or not parts[1]:
+            return "", "", str(fallback_size or "").strip()
+        if len(parts) == 2:
+            return parts[0], parts[1], str(fallback_size or "").strip()
+        return parts[0], "/".join(parts[1:-1]).strip(), parts[-1]
+
+    @classmethod
+    def _select_range(cls, category, size):
+        category_key = normalize_article(category)
+        if any(marker in category_key for marker in cls.SMALL_CATEGORY_MARKERS):
+            return cls.SMALL_RANGE
+
+        size_key = str(size or "").strip()
+        if size_key.isdecimal():
+            numeric_size = int(size_key)
+            if 128 <= numeric_size <= 140:
+                return cls.SMALL_RANGE
+            if 146 <= numeric_size <= 158:
+                return cls.LARGE_RANGE
+            return cls.SMALL_RANGE
+        return cls.LARGE_RANGE
+
+    def find_file_by_article_and_size(
+        self, article, size_from_pdf, store_name, allowed_extensions=None,
+        size_ranges=None, index=None, include_override=True,
+    ):
+        category, print_article, embedded_size = self._split_seller_article(
+            article, size_from_pdf,
+        )
+        matches = []
+        if print_article:
+            index = get_index_for_store(store_name) if index is None else index
+            print_range = self._select_range(category, embedded_size)
+            key = normalize_article(f"{print_article} ({print_range})")
+            matches = self._filter_extensions(self._lookup(index, key), allowed_extensions)
+        if matches:
+            return matches
+
+        override_path = (
+            self._check_manual_override(article, embedded_size, store_name)
+            if include_override else None
+        )
+        return [override_path] if override_path else []
+
+
 MATCHER_CLASSES = {
     "Simple": SimpleMatcher,
     "Rozenberg": RozenbergMatcher,
     "Alekseev": AlekseevMatcher,
     "PdfOnly": PdfOnlyMatcher,
     "Kristabell": KristabellMatcher,
+    "Seller": SellerMatcher,
 }
 
 MATCHER_LABELS = {
@@ -245,6 +302,7 @@ MATCHER_LABELS = {
     "Alekseev": "Alekseev — суффиксы Black/White",
     "PdfOnly": "PdfOnly — только PDF",
     "Kristabell": "Kristabell — диапазоны размеров",
+    "Seller": "Seller — артикул и диапазон принта",
 }
 
 

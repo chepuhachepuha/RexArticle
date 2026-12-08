@@ -1,113 +1,156 @@
-"""
-Модуль логирования.
-Перехватывает stdout/stderr и пишет всё в файл + консоль.
-"""
-import sys
-import os
+"""Thread-safe daily application logs and stdout/stderr capture."""
+from __future__ import annotations
+
 import datetime
+import os
+import re
+import sys
+import threading
 from typing import TextIO
 
 
+LOG_RETENTION_DAYS = 30
+_LOG_FILENAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\.log$")
+_SENSITIVE_DETAIL_NAMES = {"api_key", "authorization", "password", "token"}
+_BEARER_VALUE_RE = re.compile(r"(?i)(bearer\s+)[^\s]+")
+_WRITE_LOCK = threading.RLock()
+_ACTIVE_LOG_FILE = ""
+
+
+def get_log_dir() -> str:
+    """Return the directory containing the application's daily logs."""
+    from core.paths import get_data_dir
+    return os.path.join(get_data_dir(), "logs")
+
+
+def get_log_file_path(log_date: str | None = None) -> str:
+    """Return a daily log path in YYYY-MM-DD.log format."""
+    if log_date is None:
+        log_date = datetime.date.today().isoformat()
+    return os.path.join(get_log_dir(), f"{log_date}.log")
+
+
+def list_log_files() -> list[tuple[str, str]]:
+    """Return retained daily logs, newest first, as (date, path) pairs."""
+    directory = get_log_dir()
+    try:
+        entries = os.listdir(directory)
+    except OSError:
+        return []
+    result = []
+    for name in entries:
+        match = _LOG_FILENAME_RE.match(name)
+        if match:
+            result.append((match.group(1), os.path.join(directory, name)))
+    return sorted(result, reverse=True)
+
+
+def format_bytes(size_bytes: int | float) -> str:
+    """Return a compact human-readable byte count for structured events."""
+    value = max(0, int(size_bytes or 0))
+    for unit in ("Б", "КБ", "МБ", "ГБ"):
+        if value < 1024 or unit == "ГБ":
+            return f"{value:.0f} {unit}" if unit == "Б" else f"{value:.1f} {unit}"
+        value /= 1024
+    return "0 Б"
+
+
+def _redact_text(value: object) -> str:
+    return _BEARER_VALUE_RE.sub(r"\1***", str(value))
+
+
+def _cleanup_old_logs(log_dir: str, today: datetime.date) -> None:
+    cutoff = today - datetime.timedelta(days=LOG_RETENTION_DAYS - 1)
+    try:
+        entries = os.listdir(log_dir)
+    except OSError:
+        return
+    for name in entries:
+        match = _LOG_FILENAME_RE.match(name)
+        if not match:
+            continue
+        try:
+            log_date = datetime.date.fromisoformat(match.group(1))
+        except ValueError:
+            continue
+        if log_date < cutoff:
+            try:
+                os.remove(os.path.join(log_dir, name))
+            except OSError:
+                pass
+
+
+def _write_record(record: str) -> None:
+    """Append one already-formatted record without using stdout."""
+    global _ACTIVE_LOG_FILE
+    path = _ACTIVE_LOG_FILE or get_log_file_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with _WRITE_LOCK, open(path, "a", encoding="utf-8") as file:
+            file.write(record.rstrip("\n") + "\n")
+    except OSError:
+        # Logging must never interrupt the print-search workflow.
+        pass
+
+
+def log_event(component: str, message: str, *, level: str = "INFO", **details) -> None:
+    """Write a structured, human-readable application event."""
+    timestamp = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    fields = []
+    for key, value in details.items():
+        if value is None or value == "":
+            continue
+        rendered = "***" if key.casefold() in _SENSITIVE_DETAIL_NAMES else _redact_text(value)
+        fields.append(f"{key}={rendered}")
+    suffix = f" | {'; '.join(fields)}" if fields else ""
+    _write_record(
+        f"{timestamp} | {str(level).upper()} | {component} | "
+        f"{_redact_text(message).replace(chr(10), ' ')}{suffix}"
+    )
+
+
 class LogCapture:
-    """
-    Перехватчик stdout/stderr.
-    Пишет в файл И в оригинальную консоль одновременно.
-    """
-    
-    def __init__(self, log_file: str, original_stream: TextIO):
-        self.log_file = log_file
+    """Forward legacy stdout/stderr writes into the structured daily log."""
+
+    def __init__(self, original_stream: TextIO, component: str, level: str):
         self.original_stream = original_stream
-        self.encoding = getattr(original_stream, 'encoding', 'utf-8') or 'utf-8'
-        
-        # Создаём директорию если её нет
-        os.makedirs(os.path.dirname(log_file), exist_ok=True)
-    
+        self.component = component
+        self.level = level
+        self.encoding = getattr(original_stream, "encoding", "utf-8") or "utf-8"
+
     def write(self, text: str):
-        """Записывает текст в файл и в консоль."""
-        # 1. В оригинальную консоль
         try:
             self.original_stream.write(text)
             self.original_stream.flush()
         except Exception:
             pass
-        
-        # 2. В файл (с timestamp для каждой строки)
-        if text.strip():
-            try:
-                timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                with open(self.log_file, 'a', encoding='utf-8') as f:
-                    # Добавляем timestamp к каждой непустой строке
-                    for line in text.splitlines(keepends=True):
-                        if line.strip():
-                            f.write(f"[{timestamp}] {line}")
-                        else:
-                            f.write(line)
-            except Exception as e:
-                # Если не можем писать в файл — молча пропускаем
-                pass
-        else:
-            # Пустые строки тоже пишем (для форматирования)
-            try:
-                with open(self.log_file, 'a', encoding='utf-8') as f:
-                    f.write(text)
-            except Exception:
-                pass
-    
+        for line in str(text or "").splitlines():
+            if line.strip():
+                log_event(self.component, line.strip(), level=self.level)
+
     def flush(self):
-        """Обязательный метод для file-like объектов."""
         try:
             self.original_stream.flush()
         except Exception:
             pass
-    
+
     def isatty(self):
-        """Для совместимости с некоторыми библиотеками."""
         return False
 
 
-def setup_logging(log_dir: str = None, log_filename: str = "app.log"):
-    if log_dir is None:
-        from core.paths import get_data_dir
-        log_dir = os.path.join(get_data_dir(), "logs")
-    """
-    Настраивает перехват stdout/stderr в файл логов.
-    
-    Вызывается один раз при старте приложения.
-    
-    Args:
-        log_dir: Папка для логов
-        log_filename: Имя файла лога
-    """
-    # Создаём папку для логов
-    os.makedirs(log_dir, exist_ok=True)
-    
-    # Путь к файлу лога
-    log_file = os.path.join(log_dir, log_filename)
-    
-    # Очищаем старый лог при каждом запуске (опционально)
-    # Можно закомментировать если нужно сохранять историю
-    try:
-        if os.path.exists(log_file):
-            # Архивируем старый лог
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_file = os.path.join(log_dir, f"app_{timestamp}.log")
-            # Не архивируем если файл маленький (<100KB)
-            if os.path.getsize(log_file) > 100 * 1024:
-                os.rename(log_file, backup_file)
-            else:
-                os.remove(log_file)
-    except Exception:
-        pass
-    
-    # Устанавливаем перехватчики
-    sys.stdout = LogCapture(log_file, sys.__stdout__)
-    sys.stderr = LogCapture(log_file, sys.__stderr__)
-    
-    # Первое сообщение в лог
-    print(f"=== Логирование запущено ({datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}) ===")
-
-
-def get_log_file_path() -> str:
-    """Возвращает путь к файлу логов."""
-    from core.paths import get_data_dir
-    return os.path.join(get_data_dir(), "logs", "app.log")
+def setup_logging(log_dir: str | None = None, log_filename: str | None = None):
+    """Start daily capture and retain the latest 30 calendar days of logs."""
+    global _ACTIVE_LOG_FILE
+    directory = log_dir or get_log_dir()
+    today = datetime.date.today()
+    os.makedirs(directory, exist_ok=True)
+    _cleanup_old_logs(directory, today)
+    _ACTIVE_LOG_FILE = os.path.join(
+        directory, log_filename or f"{today.isoformat()}.log"
+    )
+    sys.stdout = LogCapture(sys.__stdout__, "STDOUT", "INFO")
+    sys.stderr = LogCapture(sys.__stderr__, "STDERR", "ERROR")
+    log_event(
+        "APP", "Логирование запущено",
+        python=sys.version.split()[0], pid=os.getpid(),
+    )

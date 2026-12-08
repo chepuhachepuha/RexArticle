@@ -69,4 +69,5 @@ if __name__ == "__main__":
 
     window.show()
     QTimer.singleShot(0, window.start_daily_supply_export)
+    QTimer.singleShot(1500, window.start_daily_trigu_statistics)
     sys.exit(app.exec())

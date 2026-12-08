@@ -24,6 +24,7 @@ from gui.main_window import (
 from matcher import (
     AlekseevMatcher,
     KristabellMatcher,
+    SellerMatcher,
     SimpleMatcher,
     get_matcher_options,
     resolve_matcher_name,
@@ -720,6 +721,83 @@ class KristabellMatcherRangeTests(unittest.TestCase):
         )
 
 
+class SellerMatcherTests(unittest.TestCase):
+    def _find(self, article, index, *, size="", allowed=None):
+        with patch("matcher.get_index_for_store", return_value=index), patch(
+            "matcher.get_override", return_value=None,
+        ):
+            return SellerMatcher().find_file_by_article_and_size(
+                article, size, "Seller_WB", allowed_extensions=allowed,
+            )
+
+    def test_uses_print_name_and_small_range_for_numeric_size(self):
+        self.assertEqual(
+            self._find(
+                "Футболка1000/HarryPotter/132",
+                {"harrypotter(128-140)": ["/prints/small.png"]},
+            ),
+            ["/prints/small.png"],
+        )
+
+    def test_letter_size_uses_large_range(self):
+        self.assertEqual(
+            self._find(
+                "Футболка1000/HarryPotter/4XS",
+                {"harrypotter(146-158)": ["/prints/large.png"]},
+            ),
+            ["/prints/large.png"],
+        )
+
+    def test_costume_and_shorts_categories_always_use_small_range(self):
+        index = {"harrypotter(128-140)": ["/prints/small.png"]}
+        self.assertEqual(
+            self._find("Костюм100/HarryPotter/4XS", index),
+            ["/prints/small.png"],
+        )
+        self.assertEqual(
+            self._find("шорты1000/HarryPotter/152", index),
+            ["/prints/small.png"],
+        )
+
+    def test_two_part_article_uses_delivery_size_when_embedded_size_is_missing(self):
+        self.assertEqual(
+            self._find(
+                "Футболка1000/LiloAndStitch",
+                {"liloandstitch(146-158)": ["/prints/large.png"]},
+                size="4XS",
+            ),
+            ["/prints/large.png"],
+        )
+
+    def test_numeric_size_between_ranges_uses_small_range(self):
+        self.assertEqual(
+            self._find(
+                "Футболка1000/HarryPotter/142",
+                {"harrypotter(128-140)": ["/prints/small.png"]},
+            ),
+            ["/prints/small.png"],
+        )
+
+    def test_missing_range_file_is_not_replaced_by_another_range(self):
+        self.assertEqual(
+            self._find(
+                "Футболка1000/HarryPotter/132",
+                {"harrypotter(146-158)": ["/prints/large.png"]},
+            ),
+            [],
+        )
+
+    def test_respects_extension_filter(self):
+        self.assertEqual(
+            self._find(
+                "Футболка1000/HarryPotter/132",
+                {"harrypotter(128-140)": ["/prints/small.pdf", "/prints/small.PNG"]},
+                allowed={".png"},
+            ),
+            ["/prints/small.PNG"],
+        )
+
+
 class NormalizedArticleAndCustomRangeTests(unittest.TestCase):
     def test_article_keys_ignore_case_spaces_and_unicode_form(self):
         composed = "Й АРТ 123"
@@ -807,7 +885,7 @@ class MatcherSelectionTests(unittest.TestCase):
         names = [name for name, _label in get_matcher_options()]
         self.assertEqual(
             names,
-            ["Simple", "Rozenberg", "Alekseev", "PdfOnly", "Kristabell"],
+            ["Simple", "Rozenberg", "Alekseev", "PdfOnly", "Kristabell", "Seller"],
         )
 
     def test_explicit_matcher_wins_and_legacy_yaml_remains_fallback(self):
@@ -911,6 +989,38 @@ class SearchCopyStatusTests(unittest.TestCase):
             self.assertEqual(Path(copied[0]).read_bytes(), b"print")
             remove_stale.assert_called_once_with("Shop_WB", missing)
 
+    def test_slash_in_size_stays_in_one_result_filename(self):
+        import gui.main_window as main_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            candidate = Path(directory) / "print.png"
+            candidate.write_bytes(b"print")
+            child = SimpleNamespace(article="ART", size="XS/S", location="")
+            delivery = SimpleNamespace(
+                store_name="Shop", supply_type="WB",
+                pdf_path=str(Path(directory) / "Delivery.pdf"),
+                display_store_name="Shop", child_count=lambda: 1,
+                child=lambda _index: child,
+            )
+            matcher = Mock()
+            matcher.find_file_by_article_and_size.return_value = [str(candidate)]
+            copied = []
+            worker = SearchWorker([delivery], directory, {})
+            worker.signals.article_copied.connect(
+                lambda _delivery, _row, path: copied.append(path)
+            )
+            with patch.object(
+                main_module, "get_type_data",
+                return_value={"matcher": "Simple", "png_only": False},
+            ), patch.object(
+                main_module, "get_matcher_for_store", return_value=matcher,
+            ):
+                worker._process_delivery(delivery)
+
+            self.assertEqual(len(copied), 1)
+            self.assertEqual(Path(copied[0]).parent.name, "Delivery")
+            self.assertIn("[XS_S]", Path(copied[0]).name)
+
     def test_copy_failure_is_reported_and_written_to_not_found(self):
         import gui.main_window as main_module
 
@@ -931,12 +1041,45 @@ class SearchCopyStatusTests(unittest.TestCase):
             ), patch.object(
                 main_module, "copy_resource",
                 side_effect=PermissionError("blocked"),
-            ):
+            ), patch.object(main_module, "log_event") as log_event:
                 worker._process_delivery(worker.delivery_items[0])
 
             self.assertEqual(statuses, ["Ошибка копирования"])
             not_found = next(Path(directory).rglob("ненайденные.txt"))
             self.assertEqual(not_found.read_text(encoding="utf-8"), "1.ART[M]\n")
+            self.assertIn(
+                "Ошибка копирования принта",
+                [call.args[1] for call in log_event.call_args_list],
+            )
+            self.assertIn(
+                "Принт не добавлен в результат",
+                [call.args[1] for call in log_event.call_args_list],
+            )
+
+    def test_missing_print_is_written_to_structured_log(self):
+        import gui.main_window as main_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            matcher = Mock()
+            matcher.find_file_by_article_and_size.return_value = []
+            worker = SearchWorker([self._delivery(directory)], directory, {})
+            with patch.object(
+                main_module, "get_type_data",
+                return_value={"matcher": "Simple", "png_only": False},
+            ), patch.object(
+                main_module, "get_matcher_for_store", return_value=matcher,
+            ), patch.object(main_module, "log_event") as log_event:
+                worker._process_delivery(worker.delivery_items[0])
+
+            missing_call = next(
+                call for call in log_event.call_args_list
+                if call.args[1] == "Принт не найден"
+            )
+            self.assertEqual(missing_call.kwargs["article"], "ART")
+            self.assertEqual(missing_call.kwargs["size"], "M")
+            self.assertEqual(
+                missing_call.kwargs["reason"], "совпадений нет",
+            )
 
     def test_exhausted_webdav_copy_has_distinct_status(self):
         import gui.main_window as main_module

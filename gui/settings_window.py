@@ -33,7 +33,7 @@ from indexer import (
 )
 from core.trigu_api import (
     TriguApiError, TriguClient, load_api_key, load_category_order,
-    load_marketplace_order, save_api_key, save_trigu_preferences,
+    load_marketplace_order, save_api_key, save_trigu_preferences
 )
 from core.trigu_product_images import (
     load_product_image_preferences, save_product_image_preferences,

@@ -1,11 +1,11 @@
 import os
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QTextEdit, QPushButton,
-    QHBoxLayout, QMessageBox, QFileDialog
+    QHBoxLayout, QMessageBox, QFileDialog, QComboBox, QLabel,
 )
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QFont, QTextCursor
-from core.logger import get_log_file_path
+from core.logger import get_log_file_path, list_log_files
 
 
 class LogWindow(QDialog):
@@ -27,13 +27,17 @@ class LogWindow(QDialog):
         
         self.setup_ui()
         self._use_system_theme()
+        self._refresh_log_dates()
         self.setup_auto_refresh()
         self.refresh_logs()
 
     def _use_system_theme(self):
         """Окно логов следует системной теме, как и остальные диалоги."""
         self.setStyleSheet("")
-        for widget in self.findChildren(QPushButton) + self.findChildren(QTextEdit):
+        for widget in (
+            self.findChildren(QPushButton) + self.findChildren(QTextEdit)
+            + self.findChildren(QComboBox)
+        ):
             widget.setStyleSheet("")
         self.save_button.setProperty("accent", True)
         self.clear_button.setProperty("destructive", True)
@@ -43,6 +47,16 @@ class LogWindow(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(8)
+
+        date_layout = QHBoxLayout()
+        date_layout.addWidget(QLabel("Журнал:"))
+        self.log_date_combo = QComboBox()
+        self.log_date_combo.currentIndexChanged.connect(
+            self._on_log_date_changed
+        )
+        date_layout.addWidget(self.log_date_combo)
+        date_layout.addStretch()
+        layout.addLayout(date_layout)
         
         # Текстовое поле для логов
         self.text_edit = QTextEdit()
@@ -163,7 +177,7 @@ class LogWindow(QDialog):
         # Кнопка "Обновить"
         self.refresh_button = QPushButton("🔄 Обновить")
         self.refresh_button.setStyleSheet(base_button_style)
-        self.refresh_button.clicked.connect(self.refresh_logs)
+        self.refresh_button.clicked.connect(self.refresh_log_dates_and_content)
         button_layout.addWidget(self.refresh_button)
         
         # Кнопка "Очистить" — тёмно-красный акцент (предупреждающее действие)
@@ -234,10 +248,42 @@ class LogWindow(QDialog):
         self.refresh_timer.setInterval(500)
         self.refresh_timer.timeout.connect(self._auto_refresh_logs)
         self.refresh_timer.start()
+
+    def _refresh_log_dates(self):
+        selected_path = self.log_date_combo.currentData() or self.log_file
+        entries = list_log_files()
+        today_path = get_log_file_path()
+        today_date = os.path.splitext(os.path.basename(today_path))[0]
+        if not any(path == today_path for _date, path in entries):
+            entries.append((today_date, today_path))
+        self.log_date_combo.blockSignals(True)
+        self.log_date_combo.clear()
+        for date_label, path in sorted(
+            entries,
+            key=lambda item: item[0],
+            reverse=True,
+        ):
+            label = (
+                f"Сегодня ({date_label})"
+                if path == today_path else date_label
+            )
+            self.log_date_combo.addItem(label, path)
+        index = self.log_date_combo.findData(selected_path)
+        self.log_date_combo.setCurrentIndex(index if index >= 0 else 0)
+        self.log_date_combo.blockSignals(False)
+        self.log_file = self.log_date_combo.currentData() or today_path
+
+    def refresh_log_dates_and_content(self):
+        self._refresh_log_dates()
+        self.refresh_logs()
+
+    def _on_log_date_changed(self, _index):
+        self.log_file = self.log_date_combo.currentData() or get_log_file_path()
+        self.refresh_logs()
     
     def _auto_refresh_logs(self):
         """Авто-обновление логов (без скролла если пользователь читает)."""
-        if not self.isVisible():
+        if not self.isVisible() or self.log_file != get_log_file_path():
             return
         
         cursor = self.text_edit.textCursor()
